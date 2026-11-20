@@ -7,7 +7,7 @@ import multiprocessing as mp
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Any, List, Optional
 
 import ray
 from loguru import logger
@@ -414,20 +414,34 @@ def skyrl_entrypoint(cfg: SkyRLTrainConfig):
     exp.run()
 
 
-def main() -> None:
-    # Peek at trainer.override_entrypoint BEFORE strict config parse: integrations
-    # may add their own config fields that core SkyRLTrainConfig doesn't know
-    # about, so the strict parse would fail. If override is set, dispatch to the
-    # named entrypoint and let it parse with its own extended config.
+def run_override_entrypoint(argv: List[str], **recipe: Any) -> bool:
+    """Dispatch to ``trainer.override_entrypoint`` when it is set in ``argv``; return whether it was.
+
+    Peeks BEFORE strict config parse: integrations may add their own config fields that
+    core SkyRLTrainConfig doesn't know about, so the strict parse would fail. The named
+    entrypoint's ``main()`` parses with its own extended config.
+
+    Entrypoints other than this one (e.g. ``examples/train/algorithms/dapo/main_dapo.py``) pass
+    what they customize as ``recipe`` (``config_cls``, ``trainer_cls``), which is forwarded as
+    keyword arguments to the integration's ``main`` so that it can compose with them. Without a
+    recipe, ``main`` is called with no arguments.
+    """
     override_entrypoint = None
-    for arg in sys.argv[1:]:
+    for arg in argv:
         if arg.startswith("trainer.override_entrypoint="):
             override_entrypoint = arg.split("=", 1)[1]
             break
-    if override_entrypoint:
-        from importlib import import_module
+    if not override_entrypoint:
+        return False
+    from importlib import import_module
 
-        return import_module(override_entrypoint).main()
+    import_module(override_entrypoint).main(**recipe)
+    return True
+
+
+def main() -> None:
+    if run_override_entrypoint(sys.argv[1:]):
+        return
 
     cfg = SkyRLTrainConfig.from_cli_overrides(sys.argv[1:])
 

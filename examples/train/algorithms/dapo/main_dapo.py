@@ -12,7 +12,7 @@ from typing import List, Tuple, Union
 from skyrl.train.config import AlgorithmConfig, make_config
 from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils import initialize_ray, validate_cfg
-from skyrl.train.entrypoints.main_base import BasePPOExp
+from skyrl.train.entrypoints.main_base import BasePPOExp, run_override_entrypoint
 
 from skyrl.train.generators.base import GeneratorOutput
 
@@ -125,6 +125,9 @@ def skyrl_entrypoint(cfg):
 
 
 def main() -> None:
+    # An integration selected with `trainer.override_entrypoint` runs DAPO with its own experiment.
+    if run_override_entrypoint(sys.argv[1:], config_cls=DAPOConfig, trainer_cls=DAPOTrainer):
+        return
     cfg = DAPOConfig.from_cli_overrides(sys.argv[1:])
     validate_cfg(cfg)
     initialize_ray(cfg)
