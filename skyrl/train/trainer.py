@@ -1476,6 +1476,10 @@ class RayPPOTrainer:
             - `["values"]`: Float[torch.Tensor, "batch_size response_len"]
         """
         fwd_keys = ["sequences", "attention_mask"]
+        if training_input.get("response_mask") is not None:
+            # Which tokens of each row are the response: with attention_mask it gives each row's prompt length,
+            # which models keyed on the engine request's prompt need in forward-only passes too.
+            fwd_keys.append("response_mask")
         if training_input.get("rollout_expert_indices") is not None:
             fwd_keys.append("rollout_expert_indices")
         if training_input.get("router_padding_mask") is not None:
