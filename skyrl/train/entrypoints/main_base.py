@@ -413,6 +413,8 @@ class BasePPOExp:
 @ray.remote(num_cpus=1)
 def skyrl_entrypoint(cfg: SkyRLTrainConfig):
     # make sure that the training loop is not run on the head node.
+    if path := os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
+        logger.add(path, level="INFO", format="{message}", mode="x")
     exp = BasePPOExp(cfg)
     exp.run()
 

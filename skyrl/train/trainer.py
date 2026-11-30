@@ -1557,6 +1557,19 @@ class RayPPOTrainer:
                 logprobs_diff_min = logprobs_diff.min().item()
                 logprobs_diff_mean = logprobs_diff.mean().item()
                 logprobs_diff_std = logprobs_diff.std().item()
+                if os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
+                    mask = training_input["loss_mask"] > 0
+                    rollout = training_input["rollout_logprobs"][mask].float().contiguous()
+                    trainer = action_log_probs[mask].float().contiguous()
+                    mismatches = (rollout.view(torch.int32) != trainer.view(torch.int32)).sum().item()
+                    logger.info(
+                        "Rollout audit step {}: {} of {} differ; mean={} max={}",
+                        self.global_step,
+                        mismatches,
+                        rollout.numel(),
+                        logprobs_diff_mean,
+                        logprobs_diff_max,
+                    )
                 self.all_metrics.update(
                     {
                         "policy/rollout_train_logprobs_abs_diff_max": logprobs_diff_max,
