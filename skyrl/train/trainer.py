@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import os
 import shutil
@@ -401,6 +402,13 @@ class RayPPOTrainer:
                             self._vllm_metrics_scraper.resume()
                         with Timer("generate", self.all_timings), deadline.operation("generate"):
                             generator_output: GeneratorOutput = await self.generate(generator_input)
+                        if os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
+                            responses = generator_output["response_ids"]
+                            for name, value in (
+                                ("generate/returned_response_tokens", sum(map(len, responses))),
+                                ("generate/returned_response_count", len(responses)),
+                            ):
+                                self.all_metrics[name] = self.all_metrics.get(name, 0) + value
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.pause()
 
@@ -593,6 +601,14 @@ class RayPPOTrainer:
 
                     self._fire("on_log", logs=log_payload)
 
+                    if os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
+                        keys = (
+                            "policy/grad_norm", "timing/step", "timing/generate", "timing/policy_train",
+                            "timing/sync_weights", "generate/returned_response_tokens",
+                            "generate/returned_response_count", "generate/min_num_tokens", "generate/max_num_tokens",
+                        )
+                        audit = {key: log_payload[key] for key in keys if key in log_payload}
+                        logger.info("Rollout step metrics {}: {}", self.global_step, json.dumps(audit))
                     self.tracker.log(log_payload, step=self.global_step, commit=True)
                     self.all_metrics = {}
                     self.all_timings = {}
@@ -1562,6 +1578,8 @@ class RayPPOTrainer:
                     rollout = training_input["rollout_logprobs"][mask].float().contiguous()
                     trainer = action_log_probs[mask].float().contiguous()
                     mismatches = (rollout.view(torch.int32) != trainer.view(torch.int32)).sum().item()
+                    self.all_metrics["policy/rollout_train_mismatched_tokens"] = mismatches
+                    self.all_metrics["policy/rollout_train_audited_tokens"] = rollout.numel()
                     logger.info(
                         "Rollout audit step {}: {} of {} differ; mean={} max={}",
                         self.global_step,
