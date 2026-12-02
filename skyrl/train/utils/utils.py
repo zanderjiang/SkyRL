@@ -1461,6 +1461,23 @@ def prepare_runtime_environment(cfg: SkyRLTrainConfig) -> dict[str, str]:
     return env_vars
 
 
+# The coordinator's rollout-audit log file (SKYRL_ROLLOUT_AUDIT_LOG), once this process has opened it.
+_rollout_audit_log: Optional[str] = None
+
+
+def add_rollout_audit_log(path: str) -> None:
+    """Write this process's log messages to ``path`` too: the coordinator's audit and step-metric lines.
+
+    The file must be new (a rerun must not append to an earlier run's record). ``configure_ray_worker_logging``
+    replaces every Loguru sink and adds this one back, so the trainer's own logging setup keeps it.
+    """
+    global _rollout_audit_log
+    with open(path, "x"):
+        pass
+    _rollout_audit_log = path
+    logger.add(path, level="INFO", format="{message}", mode="a")
+
+
 def configure_ray_worker_logging() -> None:
     """
     Configure logging for Ray workers.
@@ -1505,6 +1522,10 @@ def configure_ray_worker_logging() -> None:
     logging.root.handlers = [_InterceptHandler()]
     level = getattr(logging, level_name, logging.INFO)
     logging.root.setLevel(level)
+
+    # 3) Keep the coordinator's rollout-audit file, which ``logger.remove()`` above dropped.
+    if _rollout_audit_log is not None:
+        logger.add(_rollout_audit_log, level="INFO", format="{message}", mode="a")
 
 
 def initialize_ray(cfg: SkyRLTrainConfig):
