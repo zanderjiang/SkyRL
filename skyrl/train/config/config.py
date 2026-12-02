@@ -1644,7 +1644,8 @@ class InferenceEngineConfig(BaseConfig):
     """Pass-through kwargs for the vLLM engine.
     Names must match the engine's args. Applied last, so they silently override config-derived
     engine args (e.g. ``tensor_parallel_size``). The exception is ``logprobs_mode``, which is
-    always ``"processed_logprobs"``; any other value is rejected.
+    always ``"processed_logprobs"``; any other value is rejected. When ``isoexec`` is set, the engine
+    runs with vLLM's default ``"raw_logprobs"`` instead; do not set ``logprobs_mode`` here.
 
     For HuggingFace config overrides such as RoPE scaling, use
     ``engine_init_kwargs.hf_overrides.rope_parameters`` and set the matching trainer-side override
@@ -1958,6 +1959,9 @@ class TrainerConfig(BaseConfig):
     See https://docs.skyrl.ai/docs/checkpointing-logging/logging"""
     enable_ray_gpu_monitor: bool = True
     """Enable background Ray GPU/RAM metrics collection and logging to wandb."""
+    extra_runtime_env_vars: Dict[str, str] = field(default_factory=dict)
+    """Environment variables added, after the ones SkyRL derives from the config, to the Ray runtime env of every
+    actor SkyRL starts (trainer workers and inference engines)."""
     log_mfu: bool = True
     """Log model FLOPs utilization (MFU) metrics for policy training each step.
 
@@ -2286,6 +2290,14 @@ class SkyRLTrainConfig(BaseConfig):
     ``from_cli_overrides``): ``trainer.policy.model.path=...`` sets
     ``SkyRLTrainConfig.trainer.policy.model.path``.
     """
+
+    isoexec: Optional[Dict[str, Any]] = None
+    """Options for IsoExec, which makes the Megatron trainer and the vLLM inference engine compute
+    bit-identical logprobs. ``None`` disables it.
+
+    The keys are defined and validated by the IsoExec package, which must be installed in the driver,
+    trainer and inference engine environments. Parallelism is still set through the Megatron and
+    inference engine fields."""
 
     data: DataConfig = field(default_factory=DataConfig)
     trainer: TrainerConfig = field(default_factory=TrainerConfig)
