@@ -449,6 +449,35 @@ def test_training_step_times_forward_backward_and_optimizer_apart(dummy_config, 
     assert all(trainer.all_timings[k] >= 0 for k in ("policy_forward_backward", "policy_optim_step"))
 
 
+def test_step_rate_metrics_normalize_generation_and_training(dummy_config):
+    """The audited step reports its response-length distribution and token rates, then forgets the lengths."""
+    trainer = RayPPOTrainer(
+        cfg=dummy_config,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=None,
+    )
+    trainer._audit_response_lengths = [10, 20, 30, 40, 1024]
+    trainer.all_metrics = {"generate/returned_response_tokens": 1124}
+    trainer.all_timings = {"generate": 2.0, "policy_train": 4.0}
+    training_input = TrainingInputBatch({"attention_mask": torch.ones(5, 300, dtype=torch.long)})
+
+    metrics = trainer._step_rate_metrics(training_input)
+
+    assert metrics == {
+        "generate/response_length_max": 1024,
+        "generate/response_length_p50": 30.0,
+        "generate/response_length_p90": approx(40 + 0.6 * 984),
+        "generate/tokens_per_second": 562.0,
+        "trainer/policy_train_tokens": 1500,
+        "trainer/policy_train_tokens_per_second": 375.0,
+    }
+    assert trainer._audit_response_lengths == []
+
+
 def test_flush_pending_metrics_logs_and_clears(dummy_config):
     """Metrics accumulated for an in-flight step are flushed to the tracker."""
     trainer = RayPPOTrainer(

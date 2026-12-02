@@ -121,6 +121,14 @@ STEP_AUDIT_KEYS = (
     "generate/returned_response_count",
     "generate/min_num_tokens",
     "generate/max_num_tokens",
+    "generate/response_length_max",
+    "generate/response_length_p50",
+    "generate/response_length_p90",
+    "generate/responses_at_length_cap",
+    "generate/responses_stopped_by_length",
+    "generate/tokens_per_second",
+    "trainer/policy_train_tokens",
+    "trainer/policy_train_tokens_per_second",
     "reward/avg_raw_reward",
     "policy/rollout_train_mismatched_tokens",
     "policy/rollout_train_audited_tokens",
@@ -193,6 +201,8 @@ class RayPPOTrainer:
         self.all_metrics = {}
         self.all_timings = {}
         self.global_step = 0
+        # Response lengths of the step being generated (the audited run's length distribution).
+        self._audit_response_lengths: List[int] = []
 
         self._vllm_metrics_scraper: Optional[VLLMMetricsScraper] = (
             VLLMMetricsScraper() if cfg.generator.inference_engine.enable_ray_prometheus_stats else None
@@ -455,12 +465,17 @@ class RayPPOTrainer:
                         with Timer("generate", self.all_timings), deadline.operation("generate"):
                             generator_output: GeneratorOutput = await self.generate(generator_input)
                         if _step_audit_enabled():
-                            responses = generator_output["response_ids"]
+                            lengths = [len(response) for response in generator_output["response_ids"]]
+                            cap = self.cfg.generator.sampling_params.max_generate_length
+                            reasons = generator_output.get("stop_reasons") or []
                             for name, value in (
-                                ("generate/returned_response_tokens", sum(map(len, responses))),
-                                ("generate/returned_response_count", len(responses)),
+                                ("generate/returned_response_tokens", sum(lengths)),
+                                ("generate/returned_response_count", len(lengths)),
+                                ("generate/responses_at_length_cap", sum(n >= cap for n in lengths)),
+                                ("generate/responses_stopped_by_length", sum(r == "length" for r in reasons)),
                             ):
                                 self.all_metrics[name] = self.all_metrics.get(name, 0) + value
+                            self._audit_response_lengths.extend(lengths)
                         if self._vllm_metrics_scraper is not None:
                             self._vllm_metrics_scraper.pause()
 
@@ -614,6 +629,8 @@ class RayPPOTrainer:
                             train_time * self._num_training_gpus
                         )
                     self.all_metrics.update(self.policy_mfu_metrics(training_input))
+                    if _step_audit_enabled():
+                        self.all_metrics.update(self._step_rate_metrics(training_input))
                     # log epoch info
                     self.all_metrics.update(
                         {
@@ -1462,6 +1479,31 @@ class RayPPOTrainer:
 
         output = self.dispatch.forward(model, data_fwd_pass)
         return loss_fn_outputs_to_tensor(output.loss_fn_outputs, key=key)
+
+    def _step_rate_metrics(self, training_input: TrainingInputBatch) -> Dict[str, float]:
+        """The audited step's response-length distribution and token rates.
+
+        Two runs sample different responses, and a step's generation time follows its longest ones, so a
+        comparison of wall times needs the lengths (max, p50 and p90 with numpy's linear interpolation) and the
+        rates: generated tokens per generation second, and tokens (prompt and response, ``attention_mask``) per
+        policy-update second.
+        """
+        metrics: Dict[str, float] = {}
+        lengths, self._audit_response_lengths = self._audit_response_lengths, []
+        if lengths:
+            metrics["generate/response_length_max"] = max(lengths)
+            metrics["generate/response_length_p50"] = float(np.percentile(lengths, 50))
+            metrics["generate/response_length_p90"] = float(np.percentile(lengths, 90))
+        generate = self.all_timings.get("generate", 0.0)
+        if generate > 0 and "generate/returned_response_tokens" in self.all_metrics:
+            metrics["generate/tokens_per_second"] = self.all_metrics["generate/returned_response_tokens"] / generate
+        train = self.all_timings.get("policy_train", 0.0)
+        if training_input.get("attention_mask") is not None:
+            tokens = int(training_input["attention_mask"].sum().item())
+            metrics["trainer/policy_train_tokens"] = tokens
+            if train > 0:
+                metrics["trainer/policy_train_tokens_per_second"] = tokens / train
+        return metrics
 
     def _skip_policy_forward(self, training_input: TrainingInputBatch) -> bool:
         """Whether the policy forward pass producing the "old" logprobs can be skipped.
