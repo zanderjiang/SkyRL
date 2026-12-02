@@ -105,6 +105,57 @@ from skyrl.train.utils.trajectory_logging import TrajectoryLogger, pretty_print_
 from skyrl.train.utils.utils import ResolvedPlacementGroup, configure_ray_worker_logging
 from skyrl.train.utils.vllm_metrics_scraper import VLLMMetricsScraper
 
+# Per-step values the opt-in rollout audit (SKYRL_ROLLOUT_AUDIT_LOG) writes to the coordinator log.
+STEP_AUDIT_KEYS = (
+    "policy/grad_norm",
+    "timing/step",
+    "timing/generate",
+    "timing/fwd_logprobs_values_reward",
+    "timing/policy_train",
+    "timing/policy_forward_backward",
+    "timing/policy_optim_step",
+    "timing/sync_weights",
+    "timing/sync_weights_only_transfer",
+    "generate/returned_response_tokens",
+    "generate/returned_response_count",
+    "generate/min_num_tokens",
+    "generate/max_num_tokens",
+    "reward/avg_raw_reward",
+    "policy/rollout_train_mismatched_tokens",
+    "policy/rollout_train_audited_tokens",
+    "policy/rollout_train_logprobs_abs_diff_max",
+    "policy/rollout_train_logprobs_abs_diff_mean",
+)
+
+
+def _step_audit_enabled() -> bool:
+    """Whether a run asked for the per-step rollout audit, in the coordinator log or as a JSONL file."""
+    return bool(os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG") or os.environ.get("SKYRL_STEP_METRICS_JSONL"))
+
+
+def _step_record_value(value):
+    """A JSON value for one tracker metric: numbers stay numbers (a non-finite float becomes its string),
+    strings stay strings, and anything else (tensors, tables, histograms) is left out."""
+    if hasattr(value, "item") and getattr(value, "ndim", 0) == 0:
+        value = value.item()
+    if isinstance(value, bool) or isinstance(value, (int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    return None
+
+
+def _append_step_record(path: str, step: int, payload: Dict[str, Any]) -> None:
+    record = {"step": step}
+    for key, value in payload.items():
+        value = _step_record_value(value)
+        if value is not None:
+            record[key] = value
+    with open(path, "a") as stream:
+        stream.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
 
 class RayPPOTrainer:
     def __init__(
@@ -402,7 +453,7 @@ class RayPPOTrainer:
                             self._vllm_metrics_scraper.resume()
                         with Timer("generate", self.all_timings), deadline.operation("generate"):
                             generator_output: GeneratorOutput = await self.generate(generator_input)
-                        if os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
+                        if _step_audit_enabled():
                             responses = generator_output["response_ids"]
                             for name, value in (
                                 ("generate/returned_response_tokens", sum(map(len, responses))),
@@ -602,13 +653,12 @@ class RayPPOTrainer:
                     self._fire("on_log", logs=log_payload)
 
                     if os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
-                        keys = (
-                            "policy/grad_norm", "timing/step", "timing/generate", "timing/policy_train",
-                            "timing/sync_weights", "generate/returned_response_tokens",
-                            "generate/returned_response_count", "generate/min_num_tokens", "generate/max_num_tokens",
-                        )
-                        audit = {key: log_payload[key] for key in keys if key in log_payload}
+                        audit = {key: log_payload[key] for key in STEP_AUDIT_KEYS if key in log_payload}
                         logger.info("Rollout step metrics {}: {}", self.global_step, json.dumps(audit))
+                    if path := os.environ.get("SKYRL_STEP_METRICS_JSONL"):
+                        # The same payload the tracker receives, one JSON object per completed step, written
+                        # before the tracker so a failing external logger cannot lose the local record.
+                        _append_step_record(path, self.global_step, log_payload)
                     self.tracker.log(log_payload, step=self.global_step, commit=True)
                     self.all_metrics = {}
                     self.all_timings = {}
@@ -1417,8 +1467,11 @@ class RayPPOTrainer:
 
         Safe only when the loss optimizes against rollout logprobs and nothing else reads the
         old logprobs: rollout logprobs are present (these losses fall back to old logprobs
-        without them), the KL reward penalty is off, off-policy correction is disabled, and
-        IsoExec is off (it checks the old logprobs against the rollout logprobs).
+        without them), the KL reward penalty is off, off-policy correction is disabled,
+        IsoExec is off (it checks the old logprobs against the rollout logprobs), and the per-step
+        rollout audit is off (``SKYRL_ROLLOUT_AUDIT_LOG`` / ``SKYRL_STEP_METRICS_JSONL`` compare the old
+        logprobs with the rollout's, so an audited run computes them under every configuration and an
+        audited run without IsoExec does the same policy forward as one with it).
 
         `cispo` is anchor-dependent: with `cispo.cispo_anchor="rollout"` it optimizes against the
         rollout logprobs (like `rollout_is`) and never reads the old logprobs, so the forward can
@@ -1439,6 +1492,7 @@ class RayPPOTrainer:
             and not algorithm.use_kl_in_reward
             and not off_policy_correction_enabled(algorithm.off_policy_correction)
             and self.cfg.isoexec is None
+            and not _step_audit_enabled()
         )
 
     def _isoexec_policy_forward(self, training_input: TrainingInputBatch, fwd_keys: List[str]) -> torch.Tensor:
@@ -1573,7 +1627,7 @@ class RayPPOTrainer:
                 logprobs_diff_min = logprobs_diff.min().item()
                 logprobs_diff_mean = logprobs_diff.mean().item()
                 logprobs_diff_std = logprobs_diff.std().item()
-                if os.environ.get("SKYRL_ROLLOUT_AUDIT_LOG"):
+                if _step_audit_enabled():
                     mask = training_input["loss_mask"] > 0
                     rollout = training_input["rollout_logprobs"][mask].float().contiguous()
                     trainer = action_log_probs[mask].float().contiguous()
@@ -1731,12 +1785,16 @@ class RayPPOTrainer:
         # Training loop over epochs and mini-batches
         for _epoch in range(self.cfg.trainer.update_epochs_per_batch):
             for chunk_refs in all_chunk_refs:
-                status = self.dispatch.forward_backward_from_staged(model, chunk_refs)
+                # Timed apart so a step's training time splits into forward/backward and optimizer update
+                # (``timing/{model}_forward_backward`` and ``timing/{model}_optim_step``, summed over mini-batches).
+                with Timer(f"{model}_forward_backward", self.all_timings):
+                    status = self.dispatch.forward_backward_from_staged(model, chunk_refs)
                 for k, v in status.metrics.items():
                     all_metrics[k].append(v)
 
                 # Optimizer step after each mini batch
-                grad_norm = self.dispatch.optim_step(model)
+                with Timer(f"{model}_optim_step", self.all_timings):
+                    grad_norm = self.dispatch.optim_step(model)
                 if grad_norm is not None:
                     all_metrics["grad_norm"].append(grad_norm)
 

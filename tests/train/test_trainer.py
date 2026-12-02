@@ -367,6 +367,87 @@ def test_policy_forward_is_not_skipped_when_isoexec_is_set(dummy_config):
     assert not trainer._skip_policy_forward(training_input)
 
 
+@pytest.mark.parametrize("variable", ["SKYRL_ROLLOUT_AUDIT_LOG", "SKYRL_STEP_METRICS_JSONL"])
+def test_policy_forward_is_not_skipped_when_the_step_audit_is_set(dummy_config, monkeypatch, tmp_path, variable):
+    """An audited run compares the trainer's old logprobs with the rollout's, with or without IsoExec."""
+    monkeypatch.delenv("SKYRL_ROLLOUT_AUDIT_LOG", raising=False)
+    monkeypatch.delenv("SKYRL_STEP_METRICS_JSONL", raising=False)
+    dummy_config.trainer.algorithm.policy_loss_type = "dppo"
+    trainer = RayPPOTrainer(
+        cfg=dummy_config,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=None,
+    )
+    training_input = TrainingInputBatch({"rollout_logprobs": torch.zeros(2, 3)})
+
+    assert trainer._skip_policy_forward(training_input)
+    monkeypatch.setenv(variable, str(tmp_path / "audit"))
+    assert not trainer._skip_policy_forward(training_input)
+
+
+def test_step_record_keeps_the_tracker_numbers(tmp_path):
+    """Each completed step appends one strict-JSON line with the tracker payload's scalars."""
+    from skyrl.train.trainer import _append_step_record
+
+    path = tmp_path / "steps.jsonl"
+    payload = {
+        "timing/step": 12.5,
+        "generate/returned_response_tokens": np.int64(300),
+        "policy/rollout_train_mismatched_tokens": torch.tensor(0),
+        "policy/rollout_train_logprobs_abs_diff_max": float("nan"),
+        "flag": True,
+        "name": "x",
+        "table": [1, 2],
+        "vector": torch.zeros(3),
+    }
+    _append_step_record(str(path), 1, payload)
+    _append_step_record(str(path), 2, {"timing/step": 3})
+    import json
+
+    first, second = (json.loads(line) for line in path.read_text().splitlines())
+    assert first == {
+        "step": 1,
+        "timing/step": 12.5,
+        "generate/returned_response_tokens": 300,
+        "policy/rollout_train_mismatched_tokens": 0,
+        "policy/rollout_train_logprobs_abs_diff_max": "nan",
+        "flag": True,
+        "name": "x",
+    }
+    assert second == {"step": 2, "timing/step": 3}
+
+
+def test_training_step_times_forward_backward_and_optimizer_apart(dummy_config, monkeypatch):
+    """Training time splits into the forward/backward pass and the optimizer update, summed over mini-batches."""
+    trainer = RayPPOTrainer(
+        cfg=dummy_config,
+        tracker=None,
+        tokenizer=None,
+        train_dataset=DummyDataset(),
+        eval_dataset=None,
+        inference_engine_client=None,
+        generator=None,
+    )
+    trainer.dispatch = MagicMock()
+    trainer.dispatch.stage_data.return_value = [["chunk-a"], ["chunk-b"]]
+    trainer.dispatch.forward_backward_from_staged.return_value = SimpleNamespace(metrics={"policy_loss": 1.0})
+    trainer.dispatch.optim_step.return_value = 0.5
+    monkeypatch.setattr(trainer, "_normalize_advantages", lambda data, boundaries, prompt_boundaries: data)
+    data = SimpleNamespace(metadata={"policy_mini_batch_boundaries": [0, 1, 2]})
+
+    status = trainer._execute_training_step("policy", data)
+
+    assert status["grad_norm"] == 0.5
+    assert trainer.dispatch.forward_backward_from_staged.call_count == 2
+    assert trainer.dispatch.optim_step.call_count == 2
+    assert {"policy_forward_backward", "policy_optim_step"} <= set(trainer.all_timings)
+    assert all(trainer.all_timings[k] >= 0 for k in ("policy_forward_backward", "policy_optim_step"))
+
+
 def test_flush_pending_metrics_logs_and_clears(dummy_config):
     """Metrics accumulated for an in-flight step are flushed to the tracker."""
     trainer = RayPPOTrainer(
