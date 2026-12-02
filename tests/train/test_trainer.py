@@ -342,6 +342,7 @@ def test_rollout_full_logprobs_go_to_the_policy_forward_only(dummy_config, monke
     training_input = trainer.fwd_logprobs_values_reward(training_input)
 
     assert calls == ["critic", "ref", "before", "policy", "after"]
+    assert trainer.all_timings["policy_logprob_forward"] >= 0
     assert "rollout_full_logprobs" not in forward_keys["critic"]
     assert "rollout_full_logprobs" not in forward_keys["ref"]
     assert {"rollout_full_logprobs", "rollout_logprobs", "loss_mask", "sample_indices"} <= forward_keys["policy"]

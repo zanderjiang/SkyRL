@@ -111,6 +111,7 @@ STEP_AUDIT_KEYS = (
     "timing/step",
     "timing/generate",
     "timing/fwd_logprobs_values_reward",
+    "timing/policy_logprob_forward",
     "timing/policy_train",
     "timing/policy_forward_backward",
     "timing/policy_optim_step",
@@ -1589,14 +1590,17 @@ class RayPPOTrainer:
         if self._skip_policy_forward(training_input):
             action_log_probs = None
         elif self.cfg.isoexec is not None:
-            action_log_probs = self._isoexec_policy_forward(training_input, fwd_keys)
+            # Timed on its own (inside ``fwd_logprobs_values_reward``) so a step's time can be stated without it.
+            with Timer("policy_logprob_forward", self.all_timings):
+                action_log_probs = self._isoexec_policy_forward(training_input, fwd_keys)
         else:
-            action_log_probs = self._execute_forward_pass(
-                "policy",
-                data_fwd_pass,
-                key="logprobs",
-                mini_batch_boundaries=training_input.metadata.get("policy_mini_batch_boundaries"),
-            )
+            with Timer("policy_logprob_forward", self.all_timings):
+                action_log_probs = self._execute_forward_pass(
+                    "policy",
+                    data_fwd_pass,
+                    key="logprobs",
+                    mini_batch_boundaries=training_input.metadata.get("policy_mini_batch_boundaries"),
+                )
 
         # Empty cache after all forward passes
         self.dispatch.empty_cache()
