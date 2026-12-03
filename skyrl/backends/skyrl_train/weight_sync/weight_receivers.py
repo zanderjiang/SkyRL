@@ -276,6 +276,12 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
         skyrl_before_weight_update()
         # A round that failed part-way must not leak its partial stacked NVFP4 layers into this one.
         self._skyrl_nvfp4_stacked = None
+        from skyrl.backends.skyrl_train.patches.vllm.patch_reload_index_tensors import (
+            clear_moe_permute_index_caches,
+        )
+
+        # A level-2 sleep leaves the MXFP4 permute-index caches the reload's preparation reads holding garbage.
+        clear_moe_permute_index_caches(self.model)
         with torch.device(self.device):
             super().start_weight_update()
 
