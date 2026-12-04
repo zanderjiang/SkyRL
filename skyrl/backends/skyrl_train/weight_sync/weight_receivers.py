@@ -278,10 +278,13 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
         self._skyrl_nvfp4_stacked = None
         from skyrl.backends.skyrl_train.patches.vllm.patch_reload_index_tensors import (
             clear_moe_permute_index_caches,
+            record_moe_kernel_constants,
         )
 
         # A level-2 sleep leaves the MXFP4 permute-index caches the reload's preparation reads holding garbage.
         clear_moe_permute_index_caches(self.model)
+        # The reload rebuilds the MoE experts kernel objects; the startup decode graphs read the load-time ones'.
+        record_moe_kernel_constants(self.model)
         with torch.device(self.device):
             super().start_weight_update()
 
@@ -323,6 +326,9 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
         from skyrl.backends.skyrl_train.patches.vllm.patch_moe_kernel_constants import (
             restore_moe_kernel_constants,
         )
+        from skyrl.backends.skyrl_train.patches.vllm.patch_reload_index_tensors import (
+            rebind_moe_kernel_constants,
+        )
 
         stacked = getattr(self, "_skyrl_nvfp4_stacked", None)
         self._skyrl_nvfp4_stacked = None
@@ -332,6 +338,7 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
             super().finish_weight_update()
             # A level-2 sleep zeroes MoE kernel constants that no reload rebuilds.
             restore_moe_kernel_constants(self.model)
+            rebind_moe_kernel_constants(self.model)
         skyrl_after_weight_update()
         empty_cuda_cache_rocm()
 

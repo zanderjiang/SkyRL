@@ -1,4 +1,5 @@
-"""Keep the load-time index tensors that vLLM's DeepSeek-V4.1 weight reload gathers by valid across a level-2 sleep.
+"""Keep the load-time device tensors that vLLM's DeepSeek-V4.1 weight reload and decode graphs read valid across a level-2
+sleep.
 
 Two index tensors are made on the device during the load, inside the sleep-mode weights pool, and are held outside
 every parameter and buffer. A level-2 sleep discards that pool. Neither the worker's buffer save/restore nor the
@@ -13,6 +14,15 @@ wake, and the engine serves a permutation of the trained weights.
   (``vllm/model_executor/layers/quantization/mxfp4.py``) keeps flashinfer's device-resident shuffle row indices from
   the first load and reuses them at every reload. ``clear_moe_permute_index_caches`` empties it before each weight
   sync, so the reload's preparation rebuilds the indices from the weight shapes, as the first load did.
+
+The reload also rebuilds each MoE layer's experts kernel object (``Mxfp4MoEMethod._build_moe_kernel``), whose
+``__init__`` (``vllm/model_executor/layers/fused_moe/experts/trtllm_mxfp4_moe.py``) makes per-expert constants on the
+device: ``gemm1_clamp_limit`` (DeepSeek-V4.1's ``swiglu_limit``), ``gemm1_alpha`` and ``gemm1_beta``. The FULL decode
+CUDA graphs captured at startup keep reading the load-time object's tensors, which stay in the weights pool, while
+eager and piecewise steps read the new object's. After a level-2 sleep only the graphs read garbage, so decode
+diverges from prefill. ``record_moe_kernel_constants`` records the load-time tensors before the first weight sync, and
+``rebind_moe_kernel_constants`` copies each rebuilt object's values into them after every reload and points the
+object at them, so the graphs and the eager path read one tensor that each reload refills.
 
 Remove once vLLM keeps these on the host or rebuilds them on wake.
 """
@@ -54,3 +64,76 @@ def clear_moe_permute_index_caches(model: Any) -> int:
             cache.clear()
             cleared += 1
     return cleared
+
+
+#: Per-expert constants a MoE experts kernel object makes on the device in its ``__init__``.
+MOE_KERNEL_CONSTANTS = ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit")
+_RECORDED = "_skyrl_graph_constants"
+
+
+def _moe_experts(model: Any):
+    """Each ``(quant_method, experts)`` under ``model`` whose experts kernel object has per-expert constants."""
+    modules = getattr(model, "modules", None)
+    if modules is None:
+        return
+    for module in modules():
+        quant_method = getattr(module, "quant_method", None)
+        impl = getattr(getattr(quant_method, "moe_kernel", None), "impl", None)
+        experts = getattr(impl, "fused_experts", None)
+        if experts is not None and any(hasattr(experts, attr) for attr in MOE_KERNEL_CONSTANTS):
+            yield quant_method, experts
+
+
+def record_moe_kernel_constants(model: Any) -> int:
+    """Record, once per quant method, its experts' per-expert constants: before the first weight sync these are the
+    load-time tensors the startup CUDA graphs read. Call before every weight sync; returns the quant methods
+    recorded by this call."""
+    recorded = 0
+    for quant_method, experts in _moe_experts(model):
+        if not hasattr(quant_method, _RECORDED):
+            setattr(
+                quant_method,
+                _RECORDED,
+                {attr: getattr(experts, attr) for attr in MOE_KERNEL_CONSTANTS if hasattr(experts, attr)},
+            )
+            recorded += 1
+    return recorded
+
+
+def _layout(tensor: Any) -> Any:
+    return None if tensor is None else (tuple(tensor.shape), tensor.dtype, tensor.device)
+
+
+def rebind_moe_kernel_constants(model: Any) -> int:
+    """Copy the per-expert constants of each experts object the reload built into the recorded tensors and point the
+    object at them. Call after every weight sync's finalize; raises where the rebuilt object's constants do not match
+    the recorded ones in presence, shape, dtype or device. Returns the tensors rebound."""
+    import torch
+
+    rebound = 0
+    with torch.no_grad():
+        for quant_method, experts in _moe_experts(model):
+            recorded = getattr(quant_method, _RECORDED, None)
+            if recorded is None:
+                raise RuntimeError(
+                    f"{type(quant_method).__name__}: MoE kernel constants rebound without a record before the reload"
+                )
+            present = {attr for attr in MOE_KERNEL_CONSTANTS if hasattr(experts, attr)}
+            if present != set(recorded):
+                raise RuntimeError(
+                    f"{type(experts).__name__}: per-expert constants {sorted(present)} after the reload, "
+                    f"{sorted(recorded)} at load"
+                )
+            for attr, captured in recorded.items():
+                fresh = getattr(experts, attr)
+                if captured is None and fresh is None:
+                    continue
+                if _layout(captured) != _layout(fresh):
+                    raise RuntimeError(
+                        f"{type(experts).__name__}.{attr}: {_layout(fresh)} after the reload, {_layout(captured)} at load"
+                    )
+                if fresh is not captured:
+                    captured.copy_(fresh)
+                    setattr(experts, attr, captured)
+                rebound += 1
+    return rebound
