@@ -421,8 +421,15 @@ class CompressedSparseAttention2(MegatronModule):
         self.use_fused_kernels = use_fused_dsa_kernels(config)
         # Set by DSv41HybridSelfAttention (it owns the compressed-RoPE module).
         self.rotary_pos_emb = rotary_pos_emb
+        # On the device megatron-core builds wo_a on: the bridge loads weights before the model moves to the GPU, and
+        # under TP the sinks are scattered over NCCL.
+        sink_device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
         self.attn_sink = _shard_by_head(
-            mark_keep_in_fp32(nn.Parameter(torch.zeros(self.num_attention_heads_per_partition, dtype=torch.float32)))
+            mark_keep_in_fp32(
+                nn.Parameter(
+                    torch.zeros(self.num_attention_heads_per_partition, dtype=torch.float32, device=sink_device)
+                )
+            )
         )
         self.compressor = (
             CSA2Compressor(config, self.compress_ratio, config.v_head_dim, name=f"{name}.compressor")
