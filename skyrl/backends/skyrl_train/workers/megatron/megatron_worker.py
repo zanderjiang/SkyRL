@@ -71,6 +71,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_clip_grads_mixed_dtype im
 from skyrl.backends.skyrl_train.patches.megatron.patch_dist_ckpt_exchange_wait import (
     apply_dist_ckpt_exchange_wait_patch,
 )
+from skyrl.backends.skyrl_train.patches.megatron.patch_ddp_host_staged_params import (
+    apply_ddp_host_staged_params_patch,
+)
 from skyrl.backends.skyrl_train.patches.megatron.patch_dist_optim_te_load_state_dict import (
     apply_dist_optim_te_load_state_dict_patch,
 )
@@ -187,6 +190,9 @@ apply_distopt_mixed_dtype_group_index_patch()
 # Grad norm / clip over mixed fp32/bf16 decoupled grads (precision-aware optimizer on mHC models).
 # TODO: remove once NVIDIA/Megatron-LM#7279 is in the pinned megatron-core (see patches/megatron/README.md).
 apply_clip_grads_mixed_dtype_patch()
+# DDP buffers built from host-staged parameters: no second device copy of a buffer's parameters while
+# param_data / grad_data are allocated (DeepSeek-V4.1 at 3x8 TP4/EP24 OOMs at trainer init without it).
+apply_ddp_host_staged_params_patch()
 
 
 # Selective-recompute modules an attention variant cannot take.
