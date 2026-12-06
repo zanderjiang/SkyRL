@@ -73,7 +73,12 @@ def apply_deepseek_v41_patches() -> bool:
             if engram is not None and input_ids is not None:
                 hasher = get_hasher(engram)
                 # [b, s, L, cols] -> [s, b, L, cols] to match the [s, b, ...] activations.
-                state.engram_hashes = hasher(input_ids).transpose(0, 1).contiguous()
+                hashes = hasher(input_ids).transpose(0, 1)
+                if self.config.sequence_parallel:
+                    # The embedding scattered the sequence over TP; the Engram layers see this rank's tokens.
+                    tp = self.pg_collection.tp
+                    hashes = hashes.chunk(tp.size(), dim=0)[tp.rank()]
+                state.engram_hashes = hashes.contiguous()
         return model_forward(self, input_ids, *args, **kwargs)
 
     hybrid_model.HybridModel.forward = forward

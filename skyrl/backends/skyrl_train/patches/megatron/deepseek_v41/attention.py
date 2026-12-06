@@ -34,8 +34,16 @@ not in the pinned megatron-core), so moving to it later is mostly deleting this 
 Megatron's hybrid stack splits each DeepSeek block into an attention layer and a MoE layer, so logical layer
 ``(layer_number - 1) // 2`` owns attention hybrid layer ``layer_number``.
 
-Beyond upstream: selective recompute (``mla_up_proj`` recompute keeps V4.1's q path) and the optional KV
-fake-quant below.
+Beyond upstream: selective recompute (``mla_up_proj`` recompute keeps V4.1's q path), tensor parallelism (below)
+and the optional KV fake-quant below.
+
+Tensor parallelism (with sequence parallelism, which Megatron requires for MoE under TP) shards the query heads:
+``wq_b`` is column-parallel by head, the sinks and the sparse attention run on this rank's heads, ``wo_a`` keeps the
+output groups those heads form (``output_projection_groups`` consecutive head groups) and ``wo_b`` is row-parallel
+over them. The single KV head and everything that builds it stay replicated: ``wq_a`` / ``q_norm`` and ``wkv`` run
+on this rank's tokens (``wkv``'s output is gathered to the whole sequence, ``wq_b`` gathers its own input), and the
+compressor and the indexer read the gathered hidden states. Replicated weights see either this rank's tokens or
+this rank's heads, so their gradients are partial sums that Megatron adds over TP (``sequence_parallel``).
 """
 
 import copy
@@ -46,8 +54,13 @@ from dataclasses import dataclass
 from typing import Optional
 
 import torch
+from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
     YarnRotaryEmbedding,
+)
+from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
+from megatron.core.tensor_parallel.layers import (
+    set_tensor_model_parallel_attributes,
 )
 from megatron.core.transformer.experimental_attention_variant import (
     deepseek_v4_hybrid_attention as dsv4_attn,
@@ -67,6 +80,10 @@ from megatron.core.transformer.experimental_attention_variant.dsa_kernels import
 )
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import build_module
+from megatron.core.transformer.utils import (
+    ensure_metadata_has_dp_cp_group,
+    make_sharded_tensors_for_checkpoint,
+)
 from torch import nn
 
 # Queries scored per indexer chunk: [chunk, b, n_heads, n_compressed] fp32 stays ~0.3 GB at 10K tokens.
@@ -203,6 +220,92 @@ def _duplicated_linear(config, in_features, out_features, name):
     )
 
 
+def local_output_groups(config, tp_size: int, tp_rank: int) -> range:
+    """The ``wo_a`` output groups of this TP rank's query heads.
+
+    ``wq_b``'s column split gives rank ``r`` heads ``[r * H / tp, (r + 1) * H / tp)``; group ``g`` reads heads
+    ``[g * H / G, (g + 1) * H / G)``, so whole groups land on one rank only when ``tp`` divides ``G`` (V4.1-Flash:
+    64 heads, 8 groups of 8, two groups per rank at TP 4). ``wo_b``'s row split then reads exactly these groups.
+    """
+    heads, groups = config.num_attention_heads, config.output_projection_groups
+    if heads % groups or groups % tp_size:
+        raise ValueError(
+            f"DeepSeek-V4.1 attention under TP {tp_size} needs whole output groups per rank: "
+            f"{heads} heads in {groups} groups"
+        )
+    per_rank = groups // tp_size
+    return range(tp_rank * per_rank, (tp_rank + 1) * per_rank)
+
+
+def _shard_by_head(param: nn.Parameter) -> nn.Parameter:
+    """Mark a parameter whose dim 0 is split by query head (or head group) over TP, like a column-parallel weight."""
+    set_tensor_model_parallel_attributes(param, is_parallel=True, dim=0, stride=1)
+    return param
+
+
+def _with_head_sharded_params(module, sharded_state_dict, prefix, sharded_offsets, metadata):
+    """``MegatronModule.sharded_state_dict`` stores a module's own parameters as TP replicas; re-wrap the head-sharded
+    ones (``tensor_model_parallel``) as split on dim 0 over TP."""
+    own = {name: p for name, p in module.named_parameters(recurse=False) if getattr(p, "tensor_model_parallel", False)}
+    if own:
+        metadata = ensure_metadata_has_dp_cp_group(metadata)
+        sharded_state_dict.update(
+            make_sharded_tensors_for_checkpoint(
+                own,
+                prefix,
+                dict.fromkeys(own, 0),
+                sharded_offsets,
+                tp_group=module.pg_collection.tp,
+                dp_cp_group=metadata["dp_cp_group"],
+            )
+        )
+    return sharded_state_dict
+
+
+class SharedKVLinear(TELinear):
+    """``wkv``: the single KV head every query head reads, so it is replicated over TP (megatron-core's V4 spec
+    column-splits ``linear_kv_proj``). Under sequence parallelism it projects this rank's tokens and gathers the
+    output to the whole sequence for ``kv_norm`` and RoPE; the gather's backward reduce-scatters the gradient, which
+    each rank only has from its own heads. Built with ``DSv4HybridSelfAttention``'s ``linear_kv_proj`` arguments."""
+
+    def __init__(
+        self,
+        input_size,
+        output_size,
+        *,
+        config,
+        init_method,
+        bias,
+        skip_bias_add,
+        is_expert,
+        tp_comm_buffer_name=None,
+        tp_group=None,
+        pg_collection=None,
+        gather_output=False,
+        name=None,
+    ):
+        assert not gather_output and not is_expert
+        super().__init__(
+            input_size,
+            output_size,
+            parallel_mode="duplicated",
+            config=config,
+            init_method=init_method,
+            bias=bias,
+            skip_bias_add=skip_bias_add,
+            skip_weight_param_allocation=False,
+            tp_comm_buffer_name=tp_comm_buffer_name,
+            name=name,
+        )
+        self.sp_group = tp_group if config.sequence_parallel and tp_group.size() > 1 else None
+
+    def forward(self, x):
+        out, bias = super().forward(x)
+        if self.sp_group is not None:
+            out = gather_from_sequence_parallel_region(out, tensor_parallel_output_grad=True, group=self.sp_group)
+        return out, bias
+
+
 class CSA2Compressor(MegatronModule):
     """Pools ``compress_ratio`` consecutive tokens into one KV latent (reference ``Compressor``).
 
@@ -290,9 +393,13 @@ class CompressedSparseAttention2(MegatronModule):
     ):
         super().__init__(config=config)
         assert not is_mtp_layer, "DeepSeek-V4.1 DSpark MTP layers are not supported"
-        assert pg_collection is not None and pg_collection.tp.size() == 1, "DeepSeek-V4.1 attention is TP=1 only"
+        assert pg_collection is not None, "DeepSeek-V4.1 attention needs its process groups"
         assert pg_collection.cp.size() == 1, "DeepSeek-V4.1 attention does not support context parallelism"
         self.pg_collection = pg_collection
+        tp_size = pg_collection.tp.size()
+        assert tp_size == 1 or config.sequence_parallel, "DeepSeek-V4.1 attention under TP needs sequence parallelism"
+        # This rank's tokens are gathered for the compressor and the indexer (whole sequence) under SP.
+        self.sp_group = pg_collection.tp if tp_size > 1 else None
         assert is_v41(config), "CompressedSparseAttention2 requires config.dsv4_version == 'v4.1'"
         # Cross-layer sharing goes through one per-forward state (forward_state), which full / block recompute
         # (layers re-run in backward) and pipeline microbatch interleaving would read stale. megatron-core rejects
@@ -309,12 +416,14 @@ class CompressedSparseAttention2(MegatronModule):
         self.candidate_topk_blocks = config.csa2_candidate_topk_blocks
         self.candidate_block_size = config.csa2_candidate_block_size
         self.window_size = config.csa_window_size
-        self.num_attention_heads = config.num_attention_heads
+        self.num_attention_heads_per_partition = config.num_attention_heads // tp_size
         self.softmax_scale = softmax_scale if softmax_scale is not None else config.v_head_dim**-0.5
         self.use_fused_kernels = use_fused_dsa_kernels(config)
         # Set by DSv41HybridSelfAttention (it owns the compressed-RoPE module).
         self.rotary_pos_emb = rotary_pos_emb
-        self.attn_sink = mark_keep_in_fp32(nn.Parameter(torch.zeros(self.num_attention_heads, dtype=torch.float32)))
+        self.attn_sink = _shard_by_head(
+            mark_keep_in_fp32(nn.Parameter(torch.zeros(self.num_attention_heads_per_partition, dtype=torch.float32)))
+        )
         self.compressor = (
             CSA2Compressor(config, self.compress_ratio, config.v_head_dim, name=f"{name}.compressor")
             if self.is_kv_source
@@ -323,6 +432,24 @@ class CompressedSparseAttention2(MegatronModule):
         self.indexer = (
             CSA2Indexer(config, owns_k=self.is_kv_source, name=f"{name}.indexer") if self.is_index_source else None
         )
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        sharded = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        return _with_head_sharded_params(self, sharded, prefix, sharded_offsets, metadata)
+
+    def _gather_sequence(self, x, qr):
+        """Under sequence parallelism ``x`` / ``qr`` hold this rank's tokens; the compressor and the indexer read the
+        whole sequence. The compressor's gather reduce-scatters its gradient (each rank has it from its own heads);
+        the indexer runs without autograd."""
+        if self.is_kv_source:
+            x = gather_from_sequence_parallel_region(x, tensor_parallel_output_grad=True, group=self.sp_group)
+        else:
+            with torch.no_grad():
+                x = gather_from_sequence_parallel_region(x.detach(), group=self.sp_group)
+        if self.is_index_source:
+            with torch.no_grad():
+                qr = gather_from_sequence_parallel_region(qr.detach(), group=self.sp_group)
+        return x, qr
 
     def _rope(self, x, n, ratio):
         pos_dim = self.config.qk_pos_emb_head_dim
@@ -408,6 +535,8 @@ class CompressedSparseAttention2(MegatronModule):
             # Upstream's stack passes csa2_state; the pinned DSv4HybridSelfAttention does not, so use this forward's.
             state = csa2_state if csa2_state is not None else forward_state().csa2
             ratio = self.compress_ratio
+            if self.sp_group is not None and (self.is_kv_source or self.is_index_source):
+                x, qr = self._gather_sequence(x, qr)
             if self.is_kv_source:
                 latent = self.compressor(x)
                 state.compress_ratio = ratio
@@ -456,12 +585,27 @@ def _without_q_head_norm():
         dsv4_attn._q_rms_norm = original
 
 
+@contextmanager
+def _without_tp1_check():
+    """megatron-core's V4 attention asserts TP 1 when built (``get_pg_size(tp) == 1``, its only ``get_pg_size``
+    call); the V4.1 attention shards its heads instead (``DSv41HybridSelfAttention._shard_heads``)."""
+    original = dsv4_attn.get_pg_size
+    dsv4_attn.get_pg_size = lambda group=None: 1
+    try:
+        yield
+    finally:
+        dsv4_attn.get_pg_size = original
+
+
 class DSv41HybridSelfAttention(dsv4_attn.DSv4HybridSelfAttention):
-    """V4 attention minus the per-head query RMS norm, with compressed RoPE on every compressed layer."""
+    """V4 attention minus the per-head query RMS norm, with compressed RoPE on every compressed layer and the query
+    heads sharded over TP."""
 
     def __init__(self, config, submodules, layer_number, *args, compress_ratio=None, **kwargs):
         ratio = config.csa2_compress_ratios[logical_layer_id(layer_number)]
-        super().__init__(config, submodules, layer_number, *args, compress_ratio=ratio, **kwargs)
+        with _without_tp1_check():
+            super().__init__(config, submodules, layer_number, *args, compress_ratio=ratio, **kwargs)
+        self._shard_heads()
         if is_v41(config) and ratio == 1:
             # megatron-core's V4 attention keys YaRN + compress_rope_theta off ratio > 1; upstream V4.1 uses
             # ``use_compressed_yarn = compress_ratio > (0 if config.dsv4_version == "v4.1" else 1)``.
@@ -479,6 +623,25 @@ class DSv41HybridSelfAttention(dsv4_attn.DSv4HybridSelfAttention):
                 cp_group=self.pg_collection.cp,
             )
         self.core_attention.rotary_pos_emb = self.rotary_pos_emb
+
+    def _shard_heads(self):
+        """Keep this TP rank's query heads and their ``wo_a`` groups (``local_output_groups``). Attention sizes the
+        heads per rank by KV head, and with V4.1's one KV head (``num_query_groups`` 1) that keeps all of them."""
+        tp = self.pg_collection.tp
+        groups = local_output_groups(self.config, tp.size(), tp.rank())
+        self.num_attention_heads_per_partition = self.config.num_attention_heads // tp.size()
+        self.num_query_groups_per_partition = 1
+        self.output_projection_local_groups = len(groups)
+        if tp.size() > 1:
+            # ``linear_o_group_proj`` is ``wo_a``: [groups * o_lora_rank, heads_per_group * head_dim].
+            rows = self.config.output_projection_lora_rank
+            local = self.linear_o_group_proj.data[groups.start * rows : groups.stop * rows].clone()
+            self.linear_o_group_proj = nn.Parameter(local)
+        _shard_by_head(self.linear_o_group_proj)
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        sharded = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        return _with_head_sharded_params(self, sharded, prefix, sharded_offsets, metadata)
 
     def get_query_key_value_tensors(self, *args, **kwargs):
         # Upstream: ``if config.dsv4_version != "v4.1": q = _q_rms_norm(q, ...)`` inside the up projection.

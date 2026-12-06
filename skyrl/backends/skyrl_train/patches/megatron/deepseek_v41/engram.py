@@ -192,6 +192,10 @@ class DSv41Engram(MegatronModule):
         device = torch.cuda.current_device()
         self.q_weight = torch.nn.Parameter(torch.ones(self.hc_mult, self.dim, device=device, dtype=config.params_dtype))
         self.k_weight = torch.nn.Parameter(torch.ones(self.hc_mult, self.dim, device=device, dtype=config.params_dtype))
+        # Replicated over TP but fed this rank's tokens under sequence parallelism: Megatron sums their grads over TP
+        # (``linear_wkv``, a duplicated TELinear, is marked the same way).
+        for param in (self.q_weight, self.k_weight):
+            param.sequence_parallel = config.sequence_parallel
         self._table = None  # (fp8 rows [part, head_dim], e8m0 scales [part, head_dim/32], row_start)
 
     def _load_table(self, device):
