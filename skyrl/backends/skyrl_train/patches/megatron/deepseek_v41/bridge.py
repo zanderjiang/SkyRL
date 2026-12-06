@@ -62,6 +62,24 @@ register_deepseek_v41_config()
 apply_deepseek_v41_patches()
 
 
+def _layer_roles(hf_config):
+    n = int(hf_config.num_hidden_layers)
+    ratios = [int(r) for r in hf_config.compress_ratios[:n]]
+    kv_sources = set(hf_config.kv_source_layer_ids)
+    index_sources = set(hf_config.index_source_layer_ids)
+    return n, ratios, kv_sources, index_sources
+
+
+def _local_checkpoint_dir(name_or_path: str) -> str:
+    """Engram reads ``tokenizer.json`` and its table rows from checkpoint files: resolve a Hub repo ID to its local
+    snapshot (downloaded already when the bridge loaded the weights)."""
+    if os.path.isdir(name_or_path):
+        return name_or_path
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(name_or_path)
+
+
 @dataclass
 class DeepSeekV41HybridModelProvider(DeepSeekV4HybridModelProvider):
     """V4's provider with tensor parallelism.
@@ -94,24 +112,6 @@ class DeepSeekV41HybridModelProvider(DeepSeekV4HybridModelProvider):
             super().finalize()
         finally:
             self.tensor_model_parallel_size, self.sequence_parallel = tp, True
-
-
-def _layer_roles(hf_config):
-    n = int(hf_config.num_hidden_layers)
-    ratios = [int(r) for r in hf_config.compress_ratios[:n]]
-    kv_sources = set(hf_config.kv_source_layer_ids)
-    index_sources = set(hf_config.index_source_layer_ids)
-    return n, ratios, kv_sources, index_sources
-
-
-def _local_checkpoint_dir(name_or_path: str) -> str:
-    """Engram reads ``tokenizer.json`` and its table rows from checkpoint files: resolve a Hub repo ID to its local
-    snapshot (downloaded already when the bridge loaded the weights)."""
-    if os.path.isdir(name_or_path):
-        return name_or_path
-    from huggingface_hub import snapshot_download
-
-    return snapshot_download(name_or_path)
 
 
 @MegatronModelBridge.register_bridge(

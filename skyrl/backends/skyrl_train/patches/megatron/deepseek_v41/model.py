@@ -73,12 +73,7 @@ def apply_deepseek_v41_patches() -> bool:
             if engram is not None and input_ids is not None:
                 hasher = get_hasher(engram)
                 # [b, s, L, cols] -> [s, b, L, cols] to match the [s, b, ...] activations.
-                hashes = hasher(input_ids).transpose(0, 1)
-                if self.config.sequence_parallel:
-                    # The embedding scattered the sequence over TP; the Engram layers see this rank's tokens.
-                    tp = self.pg_collection.tp
-                    hashes = hashes.chunk(tp.size(), dim=0)[tp.rank()]
-                state.engram_hashes = hashes.contiguous()
+                state.engram_hashes = hasher(input_ids).transpose(0, 1).contiguous()
         return model_forward(self, input_ids, *args, **kwargs)
 
     hybrid_model.HybridModel.forward = forward
@@ -155,6 +150,10 @@ def apply_deepseek_v41_patches() -> bool:
         if getattr(self, "engram", None) is not None:
             hashes = forward_state().engram_hashes
             assert hashes is not None, "DeepSeek-V4.1 engram needs the model's input_ids"
+            if self.config.sequence_parallel:
+                # The hashes cover the whole sequence; the embedding scattered it over TP, so this layer holds this
+                # rank's tokens (megatron-core splits its hash-routing input_ids the same way).
+                hashes = hashes.chunk(self.tp_group.size(), dim=0)[self.tp_group.rank()]
             hidden_states = self.engram(hidden_states, hashes[:, :, self.engram_hash_index])
         return layer_forward(self, hidden_states, *args, **kwargs)
 
