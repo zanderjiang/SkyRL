@@ -86,12 +86,16 @@ from megatron.core.transformer.utils import (
 )
 from torch import nn
 
+from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41 import fake_quant
+
 # Queries scored per indexer chunk: [chunk, b, n_heads, n_compressed] fp32 stays ~0.3 GB at 10K tokens.
 _INDEXER_CHUNK = 256
 
 # Optional KV fake-quant, straight-through for gradients (SKYRL_DSV41_FAKE_QUANT):
+# - "vllm_sm100": every quantization point of vLLM 0.33's SM100 program (fake_quant.py); here the window KV, the
+#   NVFP4 compressed KV and the indexer's query and key.
 # - "vllm": vLLM's fp8_ds_mla KV cache -- the 448 NoPE dims in FP8 e4m3 per 64 with power-of-2 scales, the
-#   64 RoPE dims kept in BF16 -- for window and compressed KV alike. Matches the rollout engine.
+#   64 RoPE dims kept in BF16 -- for window and compressed KV alike (vLLM's record off SM100).
 # - "reference" (or "1"): DeepSeek's inference/model.py -- window KV FP8 per 32 over all 512 dims, compressed
 #   KV FP4 e2m1 per 16 with e4m3 scales.
 FAKE_QUANT_KV = {"1": "reference"}.get(
@@ -478,7 +482,10 @@ class CompressedSparseAttention2(MegatronModule):
         ratio = self.compress_ratio
         q, _ = indexer.linear_wq_b(qr.detach())
         q = q.view(sq, q.size(1), indexer.n_heads, indexer.head_dim)
-        q = self._rope(q, sq, 1).float()
+        q = self._rope(q, sq, 1)
+        if FAKE_QUANT_KV == fake_quant.RECIPE:
+            q = fake_quant.index_q(q)
+        q = q.float()
         weights, _ = indexer.linear_weights_proj(x.detach())
         weights = weights.float() * (indexer.softmax_scale * indexer.n_heads**-0.5)
         k = state.indexer_k.float()  # [n_c, b, d]
@@ -535,6 +542,8 @@ class CompressedSparseAttention2(MegatronModule):
             kv = fake_quant_fp8_ds_mla(kv, kv.size(-1) - self.config.qk_pos_emb_head_dim)
         elif FAKE_QUANT_KV == "reference":
             kv = fake_quant_fp8_block(kv)
+        elif FAKE_QUANT_KV == fake_quant.RECIPE:
+            kv = fake_quant.window_kv(kv)
         window_idxs = get_window_topk_idxs(self.window_size, b, sq, query.device)
         compressed_idxs = None
         kv_full = kv
@@ -555,6 +564,12 @@ class CompressedSparseAttention2(MegatronModule):
                         with torch.no_grad():
                             k, _ = self.indexer.linear_wk(latent.detach())
                             state.indexer_k = self._rope(self.indexer.k_norm(k), n_c, ratio)
+                            if FAKE_QUANT_KV == fake_quant.RECIPE:
+                                state.indexer_k = fake_quant.index_k(state.indexer_k)
+                    if FAKE_QUANT_KV == fake_quant.RECIPE:
+                        # The NVFP4 writer quantizes the FP32 RoPE of the latent; take it before the in-place RoPE.
+                        with torch.no_grad():
+                            exact_kv = self._rope(latent.detach().float(), n_c, ratio)
                     state.global_kv = self._rope(latent, n_c, ratio)
                     if FAKE_QUANT_KV == "vllm":
                         state.global_kv = fake_quant_fp8_ds_mla(
@@ -562,6 +577,8 @@ class CompressedSparseAttention2(MegatronModule):
                         )
                     elif FAKE_QUANT_KV == "reference":
                         state.global_kv = fake_quant_fp4_e4m3(state.global_kv)
+                    elif FAKE_QUANT_KV == fake_quant.RECIPE:
+                        state.global_kv = fake_quant.compressed_kv(state.global_kv, exact_kv)
             assert (
                 state.compress_ratio == ratio
             ), f"layer {self.layer_id} (ratio {ratio}) reads compressed KV of ratio {state.compress_ratio}"

@@ -1,0 +1,556 @@
+"""``SKYRL_DSV41_FAKE_QUANT=vllm_sm100``: every fake-quantized value equals the engine's dequantized operand.
+
+The references below are independent transcriptions of the producing kernels in numpy FP32 (FlashInfer's
+``mxfp8_quantize``, vLLM's window-KV CUDA writer, its NVFP4 / indexer Triton kernels, DeepGEMM's ``QuantizeToFP8``
+epilogue, FlashMLA's output cast), with E4M3 / E2M1 rounding by nearest-value search over the formats' value tables
+(ties to the even code, saturating). Weights are checked against the weight sync's own export hook.
+"""
+
+import numpy as np
+import pytest
+import torch
+
+from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41 import fake_quant as fq
+
+E8M0 = getattr(torch, "float8_e8m0fnu", None)
+
+
+@pytest.fixture
+def enabled(monkeypatch):
+    """The installed hooks read the switch per call."""
+    monkeypatch.setattr(fq, "ENABLED", True)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Format tables and kernel transcriptions (numpy)
+# ---------------------------------------------------------------------------------------------------------------
+
+_codes = np.arange(127)  # finite non-negative E4M3 codes (0x7F is NaN)
+_E4M3 = np.where(_codes >> 3 == 0, (_codes & 7) / 8 * 2.0**-6, (1 + (_codes & 7) / 8) * 2.0 ** ((_codes >> 3) - 7))
+_E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+F32 = np.float32
+
+
+def _round_to_table(y, table):
+    """Nearest table value, ties to the even code, saturating at the largest finite value; sign kept (-0 too)."""
+    a = np.minimum(np.abs(y.astype(np.float64)), table[-1])
+    hi = np.clip(np.searchsorted(table, a, side="left"), 0, len(table) - 1)
+    lo = np.clip(hi - 1, 0, len(table) - 1)
+    d_lo, d_hi = a - table[lo], table[hi] - a
+    idx = np.where((d_hi < d_lo) | ((d_hi == d_lo) & (hi % 2 == 0)), hi, lo)
+    return np.copysign(table[idx], y)
+
+
+def e4m3(y):
+    return _round_to_table(y, _E4M3)
+
+
+def e2m1(y):
+    return _round_to_table(y, _E2M1)
+
+
+def _amax(v):
+    return np.abs(v).max(axis=-1, keepdims=True).astype(F32)
+
+
+def ref_flashinfer(x, block=32):
+    """FlashInfer ``float_to_ue8m0_fast`` / ``ue8m0_to_inv_scale_fast`` / ``cvt.rn.satfinite.e4m3``."""
+    v = x.reshape(*x.shape[:-1], -1, block)
+    nm = (_amax(v) * F32(1 / 448)).astype(F32)
+    bits = nm.view(np.uint32).astype(np.int64)
+    exp, mant = (bits >> 23) & 0xFF, bits & 0x7FFFFF
+    bump = np.where((exp == 0) & (mant <= 0x400000), 0, (mant != 0).astype(np.int64))
+    ue8m0 = np.where(nm <= 0, 0, np.minimum(exp + bump, 254))
+    inv = (np.maximum(254 - ue8m0, 0) << 23).astype(np.uint32).view(F32)
+    inv = np.where(ue8m0 == 0, F32(0), inv)
+    codes = e4m3(np.clip((v * inv).astype(F32), -448, 448))
+    return (codes * np.exp2(ue8m0 - 127.0)).reshape(x.shape)
+
+
+def ref_window_kv(x, block=32):
+    """``fused_deepseek_v4_qnorm_rope_kv_insert`` (kv_mxfp8): ``ceilf(log2f(max(amax, 1e-4f) / 448.f))``."""
+    v = x.reshape(*x.shape[:-1], -1, block)
+    absmax = np.maximum(_amax(v), F32(1e-4))
+    exponent = np.ceil(np.log2((absmax / F32(448)).astype(F32)))
+    codes = e4m3(np.clip((v * np.exp2(-exponent).astype(F32)).astype(F32), -448, 448))
+    return (codes * np.exp2(exponent)).reshape(x.shape)
+
+
+def ref_deepgemm(x, block=32):
+    """DeepGEMM ``get_ue8m0_sf_exp`` on the BF16 amax + ``scale_bf16x2_into_fp8x4`` (BF16 multiply)."""
+    v = x.reshape(*x.shape[:-1], -1, block)
+    amax_bits = (_amax(v).view(np.uint32) >> 16).astype(np.int64)  # the amax of BF16 values is a BF16 value
+    sf_exp = np.maximum((amax_bits + 0x7F - 0x60) >> 7, 105 + 8) - 8
+    sf_inv = np.exp2(127.0 - sf_exp)
+    scaled = torch.from_numpy((v * sf_inv).astype(F32)).bfloat16().float().numpy()
+    return (e4m3(scaled) * np.exp2(sf_exp - 127.0)).reshape(x.shape)
+
+
+def ref_index_q(x, block=128):
+    """``fused_indexer_q``: ``exp2(ceil(log2(div_rn(max(amax, 1e-4), 448))))``, codes ``div_rn(x, scale)``."""
+    v = x.reshape(*x.shape[:-1], -1, block)
+    scale = np.exp2(np.ceil(np.log2((np.maximum(_amax(v), F32(1e-4)) / F32(448)).astype(F32)))).astype(F32)
+    return (e4m3((v / scale).astype(F32)) * scale).reshape(x.shape)
+
+
+def ref_index_k(x, block=128):
+    """``indexer_k_store`` (FP8): ``ceil(log2(max(amax, 1e-4) * fl(1/448)))``, codes ``clamp(x * 2^-e)``."""
+    v = x.reshape(*x.shape[:-1], -1, block)
+    exponent = np.ceil(np.log2((np.maximum(_amax(v), F32(1e-4)) * F32(1 / 448)).astype(F32)))
+    codes = e4m3(np.clip((v * np.exp2(-exponent).astype(F32)).astype(F32), -448, 448))
+    return (codes * np.exp2(exponent)).reshape(x.shape)
+
+
+def ref_attention_output(x, block=32):
+    """FlashMLA ``finish_tile`` cast with the normalization already applied: ``sf = max(amax, 1e-4) / 448``,
+    ``e = ((bits(sf) - 1) >> 23) + 1 - 127``, ``code = e4m3(o * 2^-e)``."""
+    v = x.reshape(*x.shape[:-1], -1, block)
+    sf = (np.maximum(_amax(v), F32(1e-4)) / F32(448)).astype(F32)
+    e = ((sf.view(np.uint32).astype(np.int64) - 1) >> 23) + 1 - 127
+    return (e4m3((v * np.exp2(-e)).astype(F32)) * np.exp2(e)).reshape(x.shape)
+
+
+def ref_nvfp4(x, block=16):
+    """``_rope_quant_insert_nvfp4_kernel``: ``s = e4m3(clamp(amax * fl(1/6), 2^-9, 448))``, ``e2m1(div_rn(x, s))``."""
+    v = x.reshape(*x.shape[:-1], -1, block)
+    scale = e4m3(np.clip((_amax(v) * F32(1 / 6)).astype(F32), F32(2.0**-9), F32(448))).astype(F32)
+    return (e2m1((v / scale).astype(F32)) * scale).reshape(x.shape)
+
+
+FLOORED_REFS = {
+    "window_kv": (ref_window_kv, 32),
+    "deepgemm": (ref_deepgemm, 32),
+    "attention_output": (ref_attention_output, 32),
+    "index_q": (ref_index_q, 128),
+    "index_k": (ref_index_k, 128),
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _bf16_from_bits(bits):
+    return torch.from_numpy(np.asarray(bits, dtype=np.int16)).view(torch.bfloat16)
+
+
+def every_bf16_amax_blocks(block, seed=0):
+    """One block per positive finite BF16 value ``a``: ``+-a`` somewhere, the rest random BF16 in [-a, a] with some
+    exact zeros and -0."""
+    gen = torch.Generator().manual_seed(seed)
+    amax = _bf16_from_bits(np.arange(1, 0x7F80)).float()  # 0x7F80 is inf
+    n = amax.numel()
+    v = (torch.rand(n, block, generator=gen) * 2 - 1) * amax[:, None]
+    v[torch.rand(n, block, generator=gen) < 0.05] = 0.0
+    v[torch.rand(n, block, generator=gen) < 0.05] = -0.0
+    pos = torch.randint(0, block, (n,), generator=gen)
+    sign = torch.where(torch.rand(n, generator=gen) < 0.5, -1.0, 1.0)
+    v[torch.arange(n), pos] = sign * amax
+    return v.bfloat16()  # |v| <= a stays true after rounding (a is representable)
+
+
+def adversarial_bf16_blocks(block):
+    """Blocks built on E4M3 rounding ties, saturation edges, zeros, -0 and subnormals."""
+    rows = []
+    mids = (_E4M3[1:] + _E4M3[:-1]) / 2
+    for k in (-20, -3, 0, 5):  # block scale 2^k: amax = 448 * 2^k
+        for chunk in range(0, len(mids), block - 1):
+            vals = np.concatenate([[448.0], mids[chunk : chunk + block - 1]]) * 2.0**k
+            rows.append(np.resize(vals * np.where(np.arange(len(vals)) % 2, -1, 1), block))
+        rows.append(np.full(block, 448.0 * 2.0**k))  # amax exactly on a power-of-two boundary
+        rows.append(np.full(block, 449.0 * 2.0**k))  # just above: the scale rounds up
+    rows.append(np.zeros(block))
+    rows.append(-np.zeros(block))
+    rows.append(np.r_[1e-4, -1e-4, np.zeros(block - 2)])  # the 1e-4 floor itself
+    rows.append(np.r_[5e-5, np.full(block - 1, 1e-7)])  # below the floor
+    rows.append(np.r_[2.0**-133, -(2.0**-130), np.full(block - 2, 2.0**-126)])  # BF16 subnormals
+    rows.append(np.r_[2.0**-118, 2.0**-127, np.zeros(block - 2)])  # FlashInfer's subnormal nm branch
+    rows.append(np.r_[3.0e38, 1.0, -1.0, np.full(block - 3, 1e-30)])  # huge amax
+    return torch.tensor(np.stack(rows), dtype=torch.float64).bfloat16()
+
+
+def _bits_equal(actual: torch.Tensor, expected: np.ndarray):
+    """Equal as FP32 values including the sign of zero."""
+    a = actual.float().numpy().astype(F32)
+    with np.errstate(over="ignore"):  # blocks near the BF16 maximum decode to inf on both sides
+        e = expected.astype(F32)
+    bad = a.view(np.uint32) != e.view(np.uint32)
+    assert not bad.any(), f"{bad.sum()} / {bad.size} differ, first: got {a[bad][:5]} expected {e[bad][:5]}"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Activation rules
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("make", [every_bf16_amax_blocks, adversarial_bf16_blocks], ids=["every_amax", "adversarial"])
+def test_q_fi_matches_flashinfer(make):
+    x = make(32)
+    expected = ref_flashinfer(x.float().numpy())
+    _bits_equal(fq.mxfp8_fi(x), expected)
+    _bits_equal(fq.mxfp8_fi(x).bfloat16(), expected)  # the BF16 operand the trainer uses is exact
+
+
+@pytest.mark.parametrize("make", [every_bf16_amax_blocks, adversarial_bf16_blocks], ids=["every_amax", "adversarial"])
+@pytest.mark.parametrize("kernel", sorted(FLOORED_REFS))
+def test_floored_rule_matches_each_kernel(make, kernel):
+    ref, block = FLOORED_REFS[kernel]
+    x = make(block)
+    expected = ref(x.float().numpy())
+    _bits_equal(fq.mxfp8_pow2_floor(x, block), expected)
+    _bits_equal(fq.mxfp8_pow2_floor(x, block).bfloat16(), expected)
+
+
+def test_q_fi_and_floored_rule_differ_only_below_the_floor():
+    x = every_bf16_amax_blocks(32)
+    differ = (fq.mxfp8_fi(x) != fq.mxfp8_pow2_floor(x, 32)).any(dim=-1)
+    amax = x.float().abs().amax(dim=-1)
+    assert differ.any() and (amax[differ] < 448 * 2.0**-23).all()
+
+
+def _nvfp4_inputs():
+    gen = torch.Generator().manual_seed(1)
+    x = torch.randn(4096, 512, generator=gen) * torch.exp2(torch.randint(-12, 6, (4096, 1), generator=gen).float())
+    rows = []
+    for s in (2.0**-9, 0.0390625, 0.75, 13.0, 448.0):  # E4M3 scales: amax = 6 s gives the scale s exactly
+        ties = np.array([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 0.1, 5.9])
+        rows.append(np.r_[6.0, ties[1:]] * s)
+        rows.append(-np.r_[6.0, ties[1:]] * s)
+        rows.append(np.r_[6.0, ties[:-1]] * s * np.where(np.arange(16) % 3, 1, -1))
+    rows.append(np.zeros(16))
+    rows.append(-np.zeros(16))
+    rows.append(np.r_[1e-6, -1e-6, 3e-7, np.zeros(13)])  # amax / 6 below 2^-9: the scale clamps up
+    rows.append(np.r_[1e4, -3e3, 7.0, np.zeros(13)])  # amax / 6 above 448: the scale clamps, codes saturate
+    rows.append(np.r_[np.float32(6 * 0.75) * (1 + 2.0**-23), np.full(15, 0.75 * 0.75)])  # off-tie by one ulp
+    adv = torch.tensor(np.stack(rows), dtype=torch.float32).repeat(1, 32)
+    return torch.cat([x, adv])
+
+
+def test_nvfp4_matches_vllm_writer():
+    x = _nvfp4_inputs()
+    expected = ref_nvfp4(x.numpy())
+    _bits_equal(fq.nvfp4_kv(x), expected)
+    _bits_equal(fq.nvfp4_kv(x).bfloat16(), expected)  # E2M1 x E4M3 is exact in BF16
+
+
+def test_e2m1_rounds_ties_to_even():
+    q = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.5, -0.25, -0.75, 1e30, -0.0, 0.2499, 0.2501])
+    got = fq._e2m1(q)
+    assert got.tolist() == [0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0, 6.0, -0.0, -1.0, 6.0, -0.0, 0.0, 0.5]
+    assert torch.signbit(got[[8, 11]]).all()
+
+
+def test_floored_rule_rejects_non_bf16_inputs():
+    with pytest.raises(AssertionError):
+        fq.mxfp8_pow2_floor(torch.randn(2, 32), 32)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Straight-through gradients
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "point",
+    [fq.window_kv, fq.index_k, fq.index_q, fq.attention_output, *[fq._ACTIVATION_RULES[r] for r in ("fi", "dg")]],
+    ids=["window_kv", "index_k", "index_q", "attention_output", "q_fi", "q_dg"],
+)
+def test_activation_points_are_straight_through(point):
+    x = (torch.randn(3, 5, 256) * 3).bfloat16().requires_grad_()
+    if point in fq._ACTIVATION_RULES.values():
+        y = fq._fq(x, point)
+        expected = point(x.detach())
+    else:
+        y = point(x)
+        block = 128 if point in (fq.index_k, fq.index_q) else 32
+        expected = fq.mxfp8_pow2_floor(x.detach(), block)
+    assert torch.equal(y.detach(), expected.bfloat16())
+    grad = torch.randn_like(y)
+    y.backward(grad)
+    assert torch.equal(x.grad, grad)
+
+
+def test_compressed_kv_quantizes_the_fp32_rope_and_passes_the_gradient():
+    exact = torch.randn(7, 2, 512) * 2
+    exact[0, 0, :8] = torch.tensor([-0.0, -1.0, -0.0, 0.0, -0.0, -0.0, 1.0, -0.0])  # NoPE pairs with a -0
+    exact[0, 1, -4:] = torch.tensor([-0.0, -1.0, -0.0, 0.0])  # RoPE pairs: the trainer's RoPE already ran
+    kv = exact.bfloat16().requires_grad_()
+    y = fq.compressed_kv(kv, exact)
+    # The writer computes (even*1 - odd*0, odd*1 + even*0) on every NoPE pair, in FP32.
+    rotated = exact.clone()
+    even, odd = exact[..., :448:2], exact[..., 1:448:2]
+    rotated[..., :448:2], rotated[..., 1:448:2] = even * 1.0 - odd * 0.0, odd * 1.0 + even * 0.0
+    assert torch.equal(y.detach().float().view(torch.int32), fq.nvfp4_kv(rotated).view(torch.int32))
+    assert torch.signbit(y[0, 0, :8]).tolist() == [False, True, True, False, False, True, False, False]
+    assert torch.signbit(y[0, 1, -4:]).tolist() == [True, True, True, False]
+    grad = torch.randn_like(y)
+    y.backward(grad)
+    assert torch.equal(kv.grad, grad)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Weights: the decode of the weight sync's export
+# ---------------------------------------------------------------------------------------------------------------
+
+bridge_needed = pytest.mark.skipif(
+    E8M0 is None or pytest.importorskip("megatron.bridge", reason="needs megatron.bridge") is None,
+    reason="needs torch.float8_e8m0fnu and megatron.bridge",
+)
+
+
+def _export(hf_weights: dict, scale_shapes: dict):
+    """The weight sync's export hook on BF16 weights, with E8M0 source scales of the release's geometry."""
+    from dataclasses import dataclass
+
+    from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.bridge import (
+        DeepSeekV41Bridge,
+    )
+
+    @dataclass(frozen=True)
+    class Task:
+        weight_dtype: torch.dtype | None = None
+
+    bridge = object.__new__(DeepSeekV41Bridge)
+    state = {k.removesuffix(".weight") + ".scale": torch.ones(s).to(E8M0) for k, s in scale_shapes.items()}
+    out = bridge.maybe_modify_converted_hf_weight(Task(), dict(hf_weights), state)
+    return {k: (out[k], out[k.removesuffix(".weight") + ".scale"]) for k in hf_weights}
+
+
+def _decode(q_weight, q_scale):
+    """Independent decode of the release formats: code x 2^(scale byte - 127)."""
+    scale = np.exp2(q_scale.view(torch.uint8).numpy().astype(np.float64) - 127)
+    if q_weight.dtype == torch.int8:  # packed E2M1, low nibble first
+        b = q_weight.view(torch.uint8).numpy().astype(np.int64)
+        nib = np.stack([b & 0xF, b >> 4], axis=-1).reshape(b.shape[0], -1)
+        vals = np.where(nib & 8, -1.0, 1.0) * _E2M1[nib & 7]
+        return vals * np.repeat(scale, vals.shape[1] // scale.shape[1], axis=1)
+    vals = q_weight.float().numpy().astype(np.float64)
+    full = np.repeat(np.repeat(scale, 32, axis=0), 32, axis=1)[: vals.shape[0], : vals.shape[1]]
+    return vals * full
+
+
+def _weights(rows, cols, seed):
+    gen = torch.Generator().manual_seed(seed)
+    w = torch.randn(rows, cols, generator=gen) * torch.exp2(torch.randint(-14, -2, (rows, 1), generator=gen).float())
+    w[0, :64] = 0.0  # an all-zero block
+    return w.bfloat16()
+
+
+@bridge_needed
+@pytest.mark.parametrize(
+    "name,rows,cols",
+    [("layers.3.attn.wq_b.weight", 256, 160), ("layers.3.ffn.experts.7.w2.weight", 96, 256)],
+    ids=["fp8_32x32", "mxfp4"],
+)
+def test_weight_is_the_decode_of_the_export(name, rows, cols):
+    w = _weights(rows, cols, 0)
+    mxfp4 = ".ffn.experts." in name
+    scale = (rows, cols // 32) if mxfp4 else (rows // 32, cols // 32)
+    exported = _export({name: w}, {name: scale})[name]
+    assert exported[0].dtype == (torch.int8 if mxfp4 else torch.float8_e4m3fn)
+    got = fq.release_weight(w, name)
+    assert got.dtype == torch.bfloat16
+    _bits_equal(got, _decode(*exported))
+
+
+@bridge_needed
+@pytest.mark.parametrize("routed", [False, True], ids=["shared_fp8", "routed_mxfp4"])
+def test_gated_fc1_equals_separate_w1_w3_exports(routed):
+    rows, cols = 64, 256
+    ffn = "ffn.experts.0" if routed else "ffn.shared_experts"
+    w1, w3 = _weights(rows, cols, 1), _weights(rows, cols, 2)
+    names = {f"layers.0.{ffn}.w1.weight": w1, f"layers.0.{ffn}.w3.weight": w3}
+    scale = (rows, cols // 32) if routed else (rows // 32, cols // 32)
+    exported = _export(names, {k: scale for k in names})
+    expected = np.concatenate([_decode(*exported[k]) for k in names])
+    _bits_equal(fq.release_weight(torch.cat([w1, w3]), f"layers.0.{ffn}.w1.weight"), expected)
+
+
+@bridge_needed
+@pytest.mark.parametrize("name", ["layers.0.attn.wo_b.weight", "layers.0.ffn.experts.0.w2.weight"])
+@pytest.mark.parametrize("tp", [2, 4])
+def test_tensor_parallel_shards_quantize_like_the_full_weight(name, tp):
+    w = _weights(256, 512, 3)
+    full = fq.release_weight(w, name)
+    for dim in (0, 1):  # column- and row-parallel shards
+        for shard, expected in zip(w.chunk(tp, dim), full.chunk(tp, dim)):
+            assert torch.equal(fq.release_weight(shard.contiguous(), name), expected)
+
+
+@bridge_needed
+@pytest.mark.parametrize("name", ["layers.0.attn.wq_a.weight", "layers.0.ffn.experts.0.w1.weight"])
+def test_released_weights_are_fixed_points(name):
+    """At step 0 the masters are exact decodes of the release; fake quantization leaves them unchanged."""
+    gen = torch.Generator().manual_seed(4)
+    rows, cols = 128, 256
+    if ".ffn.experts." in name:
+        codes = torch.randint(0, 256, (rows, cols // 2), generator=gen, dtype=torch.uint8).view(torch.int8)
+        scale = (torch.randint(100, 130, (rows, cols // 32), generator=gen).to(torch.uint8)).view(E8M0)
+    else:
+        codes = torch.randint(0, 256, (rows, cols), generator=gen, dtype=torch.uint8)
+        codes[(codes & 0x7F) == 0x7F] = 0  # no NaN codes
+        codes = codes.view(torch.float8_e4m3fn)
+        scale = (torch.randint(100, 130, (rows // 32, cols // 32), generator=gen).to(torch.uint8)).view(E8M0)
+    master = torch.from_numpy(_decode(codes, scale)).bfloat16()
+    assert torch.equal(fq.release_weight(master, name), master)
+
+
+@bridge_needed
+def test_weight_straight_through_and_cache(enabled):
+    module = torch.nn.Linear(256, 64, bias=False).bfloat16()
+    calls = []
+
+    def original():
+        calls.append(1)
+        return [module.weight]
+
+    for _ in range(3):  # three MLP chunks of one layer decode once
+        (w,) = fq._fake_quant_weights(module, original, 7, "layers.3.ffn.shared_experts.w2.weight")
+    assert torch.equal(w.detach(), fq.release_weight(module.weight.detach(), "layers.3.ffn.shared_experts.w2.weight"))
+    assert len(fq._CACHE.values) == 1
+    grad = torch.randn_like(w)
+    w.backward(grad)
+    assert torch.equal(module.weight.grad, grad)
+    fq._fake_quant_weights(module, original, 8, "layers.4.ffn.shared_experts.w2.weight")  # next layer evicts
+    assert fq._CACHE.owner == 8 and len(fq._CACHE.values) == 1
+    fq._CACHE.clear()
+
+
+@bridge_needed
+def test_wo_a_einsum_casts_the_attention_output_and_the_weight():
+    torch.manual_seed(5)
+    o = (torch.randn(4, 2, 2, 1024) * 2).bfloat16().requires_grad_()
+    w = (torch.randn(2 * 64, 1024) * 0.02).bfloat16().requires_grad_()
+    view = w.view(2, 64, -1)
+    y = fq._AttentionTorch().einsum(fq.WO_A_EQUATION, o, view)
+    expected = torch.einsum(
+        fq.WO_A_EQUATION,
+        fq.mxfp8_pow2_floor(o.detach(), 32).bfloat16(),
+        fq.release_weight(w.detach(), "attn.wo_a.weight").view(2, 64, -1),
+    )
+    assert torch.equal(y.detach(), expected)
+    y.sum().backward()
+    assert torch.equal(
+        w.grad,
+        torch.einsum("...gr,...gd->grd", torch.ones_like(y), fq.mxfp8_pow2_floor(o.detach(), 32).bfloat16()).reshape_as(
+            w
+        ),
+    )
+    assert fq._AttentionTorch().einsum("ij,jk->ik", torch.eye(2), torch.eye(2)).equal(torch.eye(2))
+    assert fq._AttentionTorch().cat is torch.cat
+
+
+def test_routed_experts_apply_the_routing_weight_after_fc2(enabled):
+    seen = {}
+
+    class Experts(torch.nn.Module):
+        def forward(self, hidden, tokens_per_expert, permuted_probs):
+            seen["probs"] = permuted_probs
+            return hidden * 3, None
+
+    experts = Experts()
+    hidden = torch.randn(6, 8).bfloat16()
+    probs = torch.rand(6).requires_grad_()
+    out, bias = fq._routed_experts_forward(experts)(hidden, [3, 3], probs)
+    assert torch.equal(seen["probs"], torch.ones(6)) and bias is None
+    assert torch.equal(out, ((hidden * 3).float() * probs.detach()[:, None]).bfloat16())
+    out.float().sum().backward()
+    assert torch.allclose(probs.grad, (hidden * 3).float().sum(-1))
+
+
+def test_backward_recompute_reuses_and_then_drops_the_decodes():
+    """The MoE recompute decodes in backward; the decodes are dropped when that backward finishes."""
+    module = torch.nn.Linear(64, 32, bias=False)
+    seen = []
+
+    class Recompute(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x * 1
+
+        @staticmethod
+        def backward(ctx, grad):
+            for _ in range(2):  # two chunks recomputed in this backward
+                fq._CACHE.get(5, "fc1", [module.weight], lambda: seen.append(1) or module.weight.detach() * 2)
+            assert fq._CACHE.values
+            return grad
+
+    fq._CACHE.clear()
+    Recompute.apply(torch.ones(3, requires_grad=True)).sum().backward()
+    assert len(seen) == 1 and not fq._CACHE.values
+
+
+def test_wo_a_einsum_is_the_only_one_with_its_equation():
+    pytest.importorskip("megatron.core")
+    import inspect
+
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as dsv4_attn,
+    )
+
+    source = inspect.getsource(dsv4_attn)
+    assert source.count(f'torch.einsum("{fq.WO_A_EQUATION}"') == 1
+    assert source.count("einsum(") == 1 and dsv4_attn.torch is torch
+
+
+def test_installed_hooks_follow_the_switch(monkeypatch):
+    module = torch.nn.Linear(64, 32, bias=False)
+    hook = fq._input_pre_hook("fi")
+    x = torch.randn(4, 64).bfloat16()
+    monkeypatch.setattr(fq, "ENABLED", False)
+    assert hook(module, (x,)) is None
+    assert fq._fake_quant_weights(module, lambda: [module.weight], 0, "attn.wq_a.weight")[0] is module.weight
+    monkeypatch.setattr(fq, "ENABLED", True)
+    assert torch.equal(hook(module, (x,))[0], fq.mxfp8_fi(x).bfloat16())
+    fq._CACHE.clear()
+
+
+@bridge_needed
+def test_fake_quant_points_are_the_bridges_quantized_weights():
+    """Every installed point is a Megatron weight the bridge maps to a released FP8 / MXFP4 weight, under the same
+    checkpoint name, and every quantized weight family of the release has a point."""
+    import fnmatch
+    from types import SimpleNamespace
+
+    from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.bridge import (
+        DeepSeekV41Bridge,
+    )
+
+    bridge = object.__new__(DeepSeekV41Bridge)
+    bridge.hf_config = SimpleNamespace(
+        num_hidden_layers=2,
+        compress_ratios=[2, 1],
+        kv_source_layer_ids=[0, 1],
+        index_source_layer_ids=[0, 1],
+        engram_layer_ids=[1],
+    )
+    pairs = []
+    for mapping in bridge.mapping_registry().mappings:
+        hf = mapping.hf_param if isinstance(mapping.hf_param, dict) else {"": mapping.hf_param}
+        for hf_name in hf.values():
+            pairs.append((mapping.megatron_param, hf_name))
+    quantized = {
+        "wq_a",
+        "wkv",
+        "wq_b",
+        "wo_b",
+        "indexer.wq_b",
+        "shared_experts.w1",
+        "shared_experts.w2",
+        "experts.*.w1",
+        "experts.*.w2",
+        "engram.wkv",
+    }
+    covered = set()
+    for suffix, (hf_suffix, _, _) in fq._LINEARS.items():
+        layer = 1 if suffix.startswith(("mlp.", "engram.")) else 0
+        hybrid = 2 * layer + (1 if suffix.startswith("mlp.") else 0)
+        name = f"decoder.layers.{hybrid}.{'' if suffix.startswith('engram.') else 'inner_layer.'}{suffix}.weight"
+        hits = [hf for meg, hf in pairs if fnmatch.fnmatchcase(name, meg) or fnmatch.fnmatchcase(name + "0", meg)]
+        assert hits, f"{name} is not a bridge-mapped weight"
+        expected = f"layers.{layer}.{hf_suffix}"
+        assert any(fnmatch.fnmatchcase(expected.replace("*", "0"), hf.replace("*", "0")) for hf in hits), (name, hits)
+        covered.add(hf_suffix.removeprefix("attn.").removeprefix("ffn.").removesuffix(".weight"))
+    assert covered == quantized
+    wo_a = [hf for meg, hf in pairs if meg.endswith("self_attention.linear_o_group_proj")]
+    assert wo_a == ["layers.0.attn.wo_a.weight", "layers.1.attn.wo_a.weight"]
