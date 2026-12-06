@@ -61,6 +61,7 @@ E2M1_MAX = 6.0
 MX_BLOCK = 32  # MXFP8 activations, MXFP4 weights (1 x 32 along K), FP8 weights (32 x 32)
 NVFP4_BLOCK = 16
 INDEX_BLOCK = 128
+KV_ROPE_DIM = 64  # the KV's last 64 dims carry RoPE, the 448 before them do not
 MIN_SCALE_EXP = -22  # 2^ceil(log2(1e-4 / 448)); DeepGEMM's kMinSFExponent - 127
 # RN-even E2M1 (cvt.rn.satfinite.e2m1x2.f32): midpoints between grid values; ties go to the even code, so up at
 # 0.75, 1.75 and 3.5 and down at 0.25, 1.25, 2.5 and 5.
@@ -178,8 +179,16 @@ def compressed_kv(kv: torch.Tensor, kv_fp32: torch.Tensor) -> torch.Tensor:
     rounding: ``kv_fp32`` is that, ``kv`` the trainer's BF16 RoPE output the gradient flows through."""
     assert kv_fp32.dtype == torch.float32 and kv_fp32.shape == kv.shape
     with torch.no_grad():
-        value = nvfp4_kv(kv_fp32).to(kv.dtype)  # E2M1 x E4M3 has at most 6 significant bits: exact in BF16
+        value = nvfp4_kv(_writer_nope_rotation(kv_fp32)).to(kv.dtype)  # at most 6 significant bits: exact in BF16
     return straight_through(kv, value)
+
+
+def _writer_nope_rotation(x: torch.Tensor) -> torch.Tensor:
+    """The NVFP4 writer rotates the NoPE pairs too, by (cos, sin) = (1, 0): ``even - odd*0`` and ``odd + even*0``
+    turn a -0 into +0 when the pair's other value is negative or +0. Only the sign of a zero can change."""
+    even, odd = x[..., :-KV_ROPE_DIM].unflatten(-1, (-1, 2)).unbind(-1)
+    nope = torch.stack((even - odd * 0.0, odd + even * 0.0), dim=-1).flatten(-2)
+    return torch.cat((nope, x[..., -KV_ROPE_DIM:]), dim=-1)
 
 
 def index_k(k: torch.Tensor) -> torch.Tensor:

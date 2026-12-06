@@ -272,9 +272,17 @@ def test_activation_points_are_straight_through(point):
 
 def test_compressed_kv_quantizes_the_fp32_rope_and_passes_the_gradient():
     exact = torch.randn(7, 2, 512) * 2
+    exact[0, 0, :8] = torch.tensor([-0.0, -1.0, -0.0, 0.0, -0.0, -0.0, 1.0, -0.0])  # NoPE pairs with a -0
+    exact[0, 1, -4:] = torch.tensor([-0.0, -1.0, -0.0, 0.0])  # RoPE pairs: the trainer's RoPE already ran
     kv = exact.bfloat16().requires_grad_()
     y = fq.compressed_kv(kv, exact)
-    assert torch.equal(y.detach().float(), fq.nvfp4_kv(exact))
+    # The writer computes (even*1 - odd*0, odd*1 + even*0) on every NoPE pair, in FP32.
+    rotated = exact.clone()
+    even, odd = exact[..., :448:2], exact[..., 1:448:2]
+    rotated[..., :448:2], rotated[..., 1:448:2] = even * 1.0 - odd * 0.0, odd * 1.0 + even * 0.0
+    assert torch.equal(y.detach().float().view(torch.int32), fq.nvfp4_kv(rotated).view(torch.int32))
+    assert torch.signbit(y[0, 0, :8]).tolist() == [False, True, True, False, False, True, False, False]
+    assert torch.signbit(y[0, 1, -4:]).tolist() == [True, True, True, False]
     grad = torch.randn_like(y)
     y.backward(grad)
     assert torch.equal(kv.grad, grad)
