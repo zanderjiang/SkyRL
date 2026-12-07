@@ -397,23 +397,94 @@ def test_released_weights_are_fixed_points(name):
 
 @bridge_needed
 def test_weight_straight_through_and_cache(enabled):
+    name = "layers.3.ffn.shared_experts.w2.weight"
     module = torch.nn.Linear(256, 64, bias=False).bfloat16()
-    calls = []
+    decodes = []
+    release_weight = fq.release_weight
 
-    def original():
-        calls.append(1)
-        return [module.weight]
+    def counted(*args):
+        decodes.append(1)
+        return release_weight(*args)
 
-    for _ in range(3):  # three MLP chunks of one layer decode once
-        (w,) = fq._fake_quant_weights(module, original, 7, "layers.3.ffn.shared_experts.w2.weight")
-    assert torch.equal(w.detach(), fq.release_weight(module.weight.detach(), "layers.3.ffn.shared_experts.w2.weight"))
-    assert len(fq._CACHE.values) == 1
-    grad = torch.randn_like(w)
-    w.backward(grad)
-    assert torch.equal(module.weight.grad, grad)
-    fq._fake_quant_weights(module, original, 8, "layers.4.ffn.shared_experts.w2.weight")  # next layer evicts
-    assert fq._CACHE.owner == 8 and len(fq._CACHE.values) == 1
-    fq._CACHE.clear()
+    fq.weights_changed()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fq, "release_weight", counted)
+        for forward in range(2):  # two model forwards of three MLP chunks each: one decode, one node per forward
+            fq._CACHE.forward += 1
+            chunks = [fq._fake_quant_weights(module, lambda: [module.weight], name)[0] for _ in range(3)]
+            assert all(w is chunks[0] for w in chunks)
+        assert len(decodes) == 1
+        (w,) = chunks[:1]
+        assert torch.equal(w.detach(), release_weight(module.weight.detach(), name))
+        grad = torch.randn_like(w)
+        w.backward(grad)
+        assert torch.equal(module.weight.grad, grad)
+        with torch.no_grad():  # a new weight version (the optimizer step) is decoded afresh
+            module.weight.mul_(2)
+        fq.weights_changed()
+        fq._CACHE.forward += 1
+        (w2,) = fq._fake_quant_weights(module, lambda: [module.weight], name)
+        assert len(decodes) == 2 and torch.equal(w2.detach(), release_weight(module.weight.detach(), name))
+        module.weight.data = module.weight.data.clone()  # new storage (a backload) without weights_changed
+        fq._CACHE.forward += 1
+        fq._fake_quant_weights(module, lambda: [module.weight], name)
+        assert len(decodes) == 3
+    fq.weights_changed()
+    assert not fq._CACHE.values and not fq._CACHE.modules
+
+
+class _FusedLinear(torch.autograd.Function):
+    """TE's ``_Linear`` under ``fuse_wgrad_accumulation``: wgrad accumulated into the handed weight's FP32
+    ``main_grad``, the weight marked, an uninitialized placeholder returned."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        ctx.main_grad_func = lambda: weight.main_grad
+        ctx.weight_ref = __import__("weakref").ref(weight)
+        return x @ weight.t()
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, weight = ctx.saved_tensors
+        ctx.main_grad_func().add_(dy.float().t() @ x.float())
+        handed = ctx.weight_ref()
+        assert handed is not None
+        handed.grad_added_to_main_grad = True
+        return dy @ weight, torch.full_like(weight, float("nan"))
+
+
+@bridge_needed
+def test_fused_wgrad_accumulates_into_the_master_main_grad(enabled):
+    """Gradient-accumulation fusion: the decoded weight carries the master's ``main_grad``; the wgrad lands there in
+    FP32, the master is marked before its grad hook runs, and the placeholder never reaches ``main_grad``."""
+    name = "layers.0.attn.wq_a.weight"
+    module = torch.nn.Linear(256, 64, bias=False).bfloat16()
+    master = module.weight
+    master.main_grad = torch.zeros(master.shape, dtype=torch.float32)
+    master.grad_added_to_main_grad = False
+    hook_saw = []
+
+    def ddp_hook(*_):  # megatron-core DDP's backward post hook
+        hook_saw.append(master.grad_added_to_main_grad)
+        if master.grad is not None and not master.grad_added_to_main_grad:
+            master.main_grad.add_(master.grad.data)
+        master.grad = None
+
+    acc = master.expand_as(master).grad_fn.next_functions[0][0]
+    acc.register_hook(ddp_hook)
+    fq.weights_changed()
+    xs = [torch.randn(8, 256).bfloat16() for _ in range(2)]
+    for x in xs:  # two microbatches, two chunks each
+        fq._CACHE.forward += 1
+        out = sum(_FusedLinear.apply(c, fq._fake_quant_weights(module, lambda: [master], name)[0]) for c in x.chunk(2))
+        out.float().sum().backward()
+    decoded = fq.release_weight(master.detach(), name).float()
+    expected = sum(torch.ones(8, 64).t() @ x.float() for x in xs)
+    assert hook_saw == [True, True] and master.grad is None
+    assert torch.allclose(master.main_grad, expected) and torch.isfinite(master.main_grad).all()
+    del decoded, acc
+    fq.weights_changed()
 
 
 @bridge_needed
@@ -440,28 +511,152 @@ def test_wo_a_einsum_casts_the_attention_output_and_the_weight():
     assert fq._AttentionTorch().cat is torch.cat
 
 
-def test_routed_experts_apply_the_routing_weight_after_fc2(enabled):
+def _routed_experts(clamp=7.0):
+    """Two local experts, H = 64, I = 32."""
+    from types import SimpleNamespace
+
+    torch.manual_seed(11)
+    weights = [(torch.randn(64, 64) * 0.2).bfloat16() for _ in range(2)]
+    fc1 = torch.nn.Module()
+    fc1._dsv41_fq_weights = lambda: weights
+    fc1._dsv41_fq_hf_param = "layers.0.ffn.experts.*.w1.weight"
+    experts = torch.nn.Module()
+    experts.config = SimpleNamespace(
+        gated_linear_unit=True,
+        activation_func=torch.nn.functional.silu,
+        moe_mlp_glu_interleave_size=None,
+        activation_func_clamp_value=clamp,
+    )
+    experts.linear_fc1 = fc1
+    experts.linear_fc2 = torch.nn.Module()
+    return experts, weights
+
+
+def test_routed_fc2_input_is_the_fp32_swiglu(enabled, monkeypatch):
+    """Rows 27-30: FC1 of q_fi(x) kept in FP32, the clamped SwiGLU in FP32, q_fi of that; and the weight gradient's
+    operand, the same SwiGLU rounded once to BF16. The native experts round FC1 and the SwiGLU to BF16 first."""
+    monkeypatch.setattr(fq, "_release_weight_like", lambda w, hf_param: w.detach())
+    experts, weights = _routed_experts(clamp=1.5)
+    hidden = (torch.randn(7, 64) * 3).bfloat16()
+    value, operand = fq._routed_fc2_input(experts, hidden, [3, 4])
+    xq = fq.mxfp8_fi(hidden).bfloat16()
+    proj = torch.cat([x.float() @ w.float().t() for x, w in zip(xq.split([3, 4]), weights)])
+    gate, up = proj[:, :32].clamp(max=1.5), proj[:, 32:].clamp(-1.5, 1.5)
+    assert (proj[:, :32] > 1.5).any() and (proj[:, 32:].abs() > 1.5).any()  # both clamps bite
+    h = torch.nn.functional.silu(gate) * up
+    assert torch.equal(value, fq.mxfp8_fi(h).bfloat16()) and torch.equal(operand, h.bfloat16())
+    native_proj = proj.bfloat16()
+    gate, up = native_proj[:, :32].clamp(max=1.5), native_proj[:, 32:].clamp(-1.5, 1.5)
+    native = fq.mxfp8_fi(torch.nn.functional.silu(gate) * up).bfloat16()
+    assert not torch.equal(native, value)
+
+
+def test_routed_experts_run_with_unit_probabilities(enabled, monkeypatch):
+    """The routing weight enters after FC2 (``_combine_with_probs``): the experts see unit probabilities and FC2 its
+    precomputed input, which the wrapper takes back afterwards."""
+    monkeypatch.setattr(fq, "_release_weight_like", lambda w, hf_param: w.detach())
+    experts, _ = _routed_experts()
     seen = {}
 
-    class Experts(torch.nn.Module):
-        def forward(self, hidden, tokens_per_expert, permuted_probs):
-            seen["probs"] = permuted_probs
-            return hidden * 3, None
+    def forward(hidden, tokens_per_expert, permuted_probs):
+        seen["probs"] = permuted_probs
+        seen["fc2_input"] = experts.linear_fc2.__dict__.get("_dsv41_fq_input")
+        return hidden * 3, None
 
-    experts = Experts()
-    hidden = torch.randn(6, 8).bfloat16()
-    probs = torch.rand(6).requires_grad_()
-    out, bias = fq._routed_experts_forward(experts)(hidden, [3, 3], probs)
-    assert torch.equal(seen["probs"], torch.ones(6)) and bias is None
-    assert torch.equal(out, ((hidden * 3).float() * probs.detach()[:, None]).bfloat16())
-    out.float().sum().backward()
-    assert torch.allclose(probs.grad, (hidden * 3).float().sum(-1))
+    experts.forward = forward
+    hidden = torch.randn(7, 64).bfloat16()
+    probs = torch.rand(7)
+    out, bias = fq._routed_experts_forward(experts)(hidden, [3, 4], probs)
+    assert torch.equal(seen["probs"], torch.ones(7)) and bias is None and torch.equal(out, hidden * 3)
+    value, operand = seen["fc2_input"]
+    assert value.shape == operand.shape == (7, 32)
+    assert "_dsv41_fq_input" not in experts.linear_fc2.__dict__
 
 
-def test_backward_recompute_reuses_and_then_drops_the_decodes():
-    """The MoE recompute decodes in backward; the decodes are dropped when that backward finishes."""
+@pytest.mark.parametrize("wgrad_on_input", [True, False])
+def test_wgrad_multiplies_the_pre_quantization_input(enabled, wgrad_on_input):
+    """IsoExec's straight-through backward: ``dX = dY W``, ``dW = dY^T X`` with the pre-quantization ``X`` (wo_b:
+    the quantized one). The forward multiplies ``q_fi(X)``."""
+    torch.manual_seed(3)
+    module = torch.nn.Linear(64, 32, bias=False).bfloat16()
+    module._dsv41_fq_weights = lambda: [module.weight]
+    module.register_forward_pre_hook(fq._input_pre_hook("fi", wgrad_on_input))
+    module.register_forward_hook(fq._input_post_hook)
+    x = torch.randn(8, 64).bfloat16().requires_grad_()
+    q = fq.mxfp8_fi(x.detach()).bfloat16()
+    assert not torch.equal(q, x.detach())
+    y = module(x)
+    assert torch.equal(y, torch.nn.functional.linear(q, module.weight.detach()))
+    dy = torch.randn_like(y)
+    y.backward(dy)
+    assert torch.equal(x.grad, dy @ module.weight.detach())
+    assert torch.equal(module.weight.grad, dy.t() @ (x.detach() if wgrad_on_input else q))
+    assert "_dsv41_fq_wgrad_operand" not in module.__dict__
+
+
+def test_tf32_rounds_to_nearest_even():
+    one = 1.0
+    cases = {
+        one + 2**-11: one,  # tie, even below
+        one + 3 * 2**-11: one + 2**-9,  # tie, even above
+        one + 2**-11 + 2**-20: one + 2**-10,
+        -(one + 2**-11 + 2**-20): -(one + 2**-10),
+        2.0**-130: 2.0**-130,  # subnormal with no low bits set
+    }
+    x = torch.tensor(list(cases), dtype=torch.float32)
+    assert torch.equal(fq.tf32_rne(x.clone()), torch.tensor(list(cases.values()), dtype=torch.float32))
+    r = torch.randn(4096) * 10
+    t = fq.tf32_rne(r.clone())
+    assert ((t.view(torch.int32) & 0x1FFF) == 0).all()
+    assert ((t - r).abs() <= r.abs() * 2**-11).all()
+
+
+def test_mhc_collapse_and_post_round_once():
+    """Rows 4-5: FP32 sums of BF16 streams with FP32 coefficients, one BF16 rounding."""
+    torch.manual_seed(1)
+    x = torch.randn(5, 2, 4, 64).bfloat16()
+    pre = torch.rand(5, 2, 4)
+    want = (x.double() * pre.double().unsqueeze(-1)).sum(2)
+    got = fq._mhc_collapse(x, pre)
+    assert got.dtype == torch.bfloat16 and torch.equal(got, want.float().bfloat16())
+    out = torch.randn(5, 2, 64).bfloat16()
+    post, comb = torch.rand(5, 2, 4), torch.rand(5, 2, 4, 4)
+    want = post.double().unsqueeze(-1) * out.double().unsqueeze(2) + (
+        comb.double().unsqueeze(-1) * x.double().unsqueeze(3)
+    ).sum(2)
+    got = fq._mhc_post(comb, x, post, out, None)
+    assert got.shape == (5, 2, 4, 64) and got.dtype == torch.bfloat16
+    assert (got.float() - want.float().bfloat16().float()).abs().max() <= want.abs().max() * 2**-8
+
+
+def test_rope_tables_are_fp32_only_when_enabled(monkeypatch):
+    calls = []
+
+    class Rope:
+        def get_cached_cos_sin(self, seq_len, offset=0, dtype=torch.bfloat16, packed_seq=False, mscale=None):
+            calls.append((offset, dtype, packed_seq))
+
+    rope = Rope()
+    fq._fp32_rope_tables(rope)  # megatron-core's signature: (seq_len, offset, dtype, packed_seq, cp_group, mscale)
+    monkeypatch.setattr(fq, "ENABLED", False)
+    rope.get_cached_cos_sin(8, 0, torch.bfloat16, True)
+    rope.get_cached_cos_sin(8, dtype=torch.bfloat16)
+    monkeypatch.setattr(fq, "ENABLED", True)
+    rope.get_cached_cos_sin(8, 0, torch.bfloat16, True)
+    rope.get_cached_cos_sin(8, dtype=torch.bfloat16, packed_seq=True)
+    rope.get_cached_cos_sin(8, 2)
+    bf16, f32 = torch.bfloat16, torch.float32
+    assert calls == [(0, bf16, True), (0, bf16, False), (0, f32, True), (0, f32, True), (2, f32, False)]
+
+
+def test_backward_recompute_reuses_the_decodes_with_its_own_nodes(enabled):
+    """A recompute in the backward (selective MoE recompute) reads the forward's decodes through its own nodes."""
     module = torch.nn.Linear(64, 32, bias=False)
-    seen = []
+    seen, handed = [], []
+
+    def decode(w, hf_param):
+        seen.append(1)
+        return w.detach() * 2
 
     class Recompute(torch.autograd.Function):
         @staticmethod
@@ -470,14 +665,20 @@ def test_backward_recompute_reuses_and_then_drops_the_decodes():
 
         @staticmethod
         def backward(ctx, grad):
-            for _ in range(2):  # two chunks recomputed in this backward
-                fq._CACHE.get(5, "fc1", [module.weight], lambda: seen.append(1) or module.weight.detach() * 2)
-            assert fq._CACHE.values
+            with torch.enable_grad():
+                for _ in range(2):  # two chunks recomputed in this backward
+                    handed.append(fq._fake_quant_weights(module, lambda: [module.weight], "attn.wq_a.weight")[0])
             return grad
 
-    fq._CACHE.clear()
-    Recompute.apply(torch.ones(3, requires_grad=True)).sum().backward()
-    assert len(seen) == 1 and not fq._CACHE.values
+    fq.weights_changed()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fq, "_release_weight_like", decode)
+        fq._CACHE.forward += 1
+        first = fq._fake_quant_weights(module, lambda: [module.weight], "attn.wq_a.weight")[0]
+        Recompute.apply(torch.ones(3, requires_grad=True)).sum().backward()
+    assert len(seen) == 1 and handed[0] is handed[1] and handed[0] is not first
+    assert torch.equal(handed[0].detach(), first.detach())
+    fq.weights_changed()
 
 
 def test_wo_a_einsum_is_the_only_one_with_its_equation():
@@ -495,14 +696,15 @@ def test_wo_a_einsum_is_the_only_one_with_its_equation():
 
 def test_installed_hooks_follow_the_switch(monkeypatch):
     module = torch.nn.Linear(64, 32, bias=False)
-    hook = fq._input_pre_hook("fi")
+    module._dsv41_fq_weights = lambda: [module.weight]
+    hook = fq._input_pre_hook("fi", wgrad_on_input=True)
     x = torch.randn(4, 64).bfloat16()
     monkeypatch.setattr(fq, "ENABLED", False)
     assert hook(module, (x,)) is None
-    assert fq._fake_quant_weights(module, lambda: [module.weight], 0, "attn.wq_a.weight")[0] is module.weight
+    assert fq._fake_quant_weights(module, lambda: [module.weight], "attn.wq_a.weight")[0] is module.weight
     monkeypatch.setattr(fq, "ENABLED", True)
     assert torch.equal(hook(module, (x,))[0], fq.mxfp8_fi(x).bfloat16())
-    fq._CACHE.clear()
+    fq.weights_changed()
 
 
 @bridge_needed
@@ -554,3 +756,121 @@ def test_fake_quant_points_are_the_bridges_quantized_weights():
     assert covered == quantized
     wo_a = [hf for meg, hf in pairs if meg.endswith("self_attention.linear_o_group_proj")]
     assert wo_a == ["layers.0.attn.wo_a.weight", "layers.1.attn.wo_a.weight"]
+
+
+def _engine_attention_reference(query, kv, sink, idxs, softmax_scale):
+    """The engine leaf's program, one row and head at a time in FP64 except its own roundings (BF16 P; FP32 c)."""
+    sq, b, heads, d = query.shape
+    c = float(torch.tensor(softmax_scale * float(torch.tensor(1.44269504, dtype=torch.float32)), dtype=torch.float32))
+    o = torch.zeros(sq, b, heads, d, dtype=torch.float64)
+    scale = torch.zeros(sq, b, heads, dtype=torch.float64)
+    for t in range(sq):
+        for h in range(heads):
+            m, l, acc = -1e30, 0.0, torch.zeros(d, dtype=torch.float64)
+            slots = idxs[0, t].tolist()
+            slots += [-1] * (-len(slots) % 64)
+            for s0 in range(0, len(slots), 64):
+                keys = [j for j in slots[s0 : s0 + 64] if j >= 0]
+                if not keys:
+                    continue  # an empty step: max -inf, no rescale, nothing added
+                logits = (query[t, 0, h].double() @ kv[keys, 0].double().t()).float().double()
+                mt = float(torch.tensor(float(logits.max()), dtype=torch.float32) * c)
+                if mt - m > 6:
+                    new = max(mt, m)
+                    a, m = 2.0 ** (m - new), new
+                    acc, l = acc * a, l * a
+                p = torch.exp2(logits * c - m)
+                l += float(p.sum())
+                acc += p.bfloat16().double() @ kv[keys, 0].double()
+            o[t, 0, h] = acc
+            scale[t, 0, h] = 0.0 if l == 0 else 1.0 / (l + 2.0 ** (float(sink[h]) * 1.44269504 - m))
+    return o, scale
+
+
+def test_attention_is_recomputed_as_the_engine_does(enabled):
+    """Rows 22c-22h: the unnormalized FP32 output and its scale follow the engine's program (64-slot steps, lazy max,
+    BF16 P); outside a fake-quant attention forward nothing is kept."""
+    torch.manual_seed(2)
+    sq, b, heads, d = 9, 1, 2, 64
+    query = (torch.randn(sq, b, heads, d) * 2).bfloat16()
+    kv = (torch.randn(sq, b, d) * 2).bfloat16()
+    sink = torch.randn(heads)
+    # 70 window slots (two steps: a step with pads in place) and 4 "compressed" slots
+    window = torch.arange(sq)[:, None] - torch.arange(69, -1, -1)[None, :]
+    window = torch.where(window < 0, -1, window)
+    compressed = torch.tensor([2, -1, 0, 1]).expand(sq, 4)  # score order; the engine lists positions ascending
+    groups = (window[None], compressed[None])
+    idxs = torch.cat([window, torch.tensor([0, 1, 2, -1]).expand(sq, 4)], dim=-1)[None]
+    assert torch.equal(fq._slot_order(groups), idxs.int())
+    out = torch.empty(sq, b, heads * d).bfloat16()
+    fq.attention_fp32(out, query, kv, sink, groups, 0.3)
+    assert "o" not in fq._ATTENTION  # not inside a fake-quant attention forward
+    fq._ATTENTION["active"] = True
+    try:
+        fq.attention_fp32(out, query, kv, sink, groups, 0.3, rows_per_chunk=4)
+        got, scale = fq._ATTENTION.pop("o"), fq._ATTENTION.pop("scale")
+    finally:
+        fq._ATTENTION.clear()
+    assert got.dtype == scale.dtype == torch.float32 and got.shape == (sq, b, heads, d)
+    want, want_scale = _engine_attention_reference(query, kv, sink, idxs, 0.3)
+    assert torch.allclose(got.double(), want, rtol=1e-5, atol=1e-5)
+    assert torch.allclose(scale.double(), want_scale, rtol=1e-5)
+
+
+def test_attention_output_cast_folds_the_normalization():
+    torch.manual_seed(3)
+    o = torch.randn(3, 2, 64) * 40  # unnormalized
+    scale = torch.rand(3, 2) * 0.1
+    got = fq.attention_output_fp32(o, scale)
+    v = (o * scale[..., None]).unflatten(-1, (-1, 32))
+    amax = torch.clamp(v.abs().amax(-1, keepdim=True), min=1e-4)
+    e = torch.ceil(torch.log2(amax / 448))
+    want = ((o.unflatten(-1, (-1, 32)) * (scale[..., None, None] * torch.exp2(-e))).to(torch.float8_e4m3fn).float()
+            * torch.exp2(e)).flatten(-2)
+    assert torch.equal(got, want)
+    # the floor applies to the normalized amax
+    tiny = fq.attention_output_fp32(torch.full((1, 1, 32), 1e-3), torch.full((1, 1), 1e-3))
+    assert torch.equal(tiny, (torch.full((1, 1, 32), 1e-6) * 2.0**22).to(torch.float8_e4m3fn).float() * 2.0**-22)
+
+
+def test_wo_a_casts_the_recorded_engine_output(enabled, monkeypatch):
+    monkeypatch.setattr(fq, "_release_weight_like", lambda w, hf_param: w.detach())
+    torch.manual_seed(4)
+    cast = (torch.randn(3, 1, 2, 64) * 3).bfloat16()
+    o = torch.randn(3, 1, 2, 64).bfloat16().requires_grad_()
+    w = (torch.randn(2 * 32, 64) * 0.1).bfloat16()
+    view = w.view(2, 32, 64)
+    fq._ATTENTION["cast"] = cast.float().view(3, 1, 4, 32)  # any layout with o's element order
+    try:
+        y = fq._AttentionTorch().einsum(fq.WO_A_EQUATION, o, view)
+    finally:
+        fq._ATTENTION.clear()
+    assert torch.equal(y, torch.einsum(fq.WO_A_EQUATION, cast, view))
+    y.float().sum().backward()  # straight through to o
+    assert torch.equal(o.grad, torch.einsum("...gr,grd->...gd", torch.ones_like(y), view))
+    fq.weights_changed()
+
+
+def test_inverse_rope_rotates_and_casts_the_fp32_output():
+    calls = []
+
+    def rope(t, cos, sin, *args, inverse=False, **kwargs):
+        calls.append((t.dtype, inverse))
+        return t * 2
+
+    wrapped = fq._inverse_rope(rope)
+    t = torch.ones(2, 1, 1, 32).bfloat16()
+    cos = sin = torch.zeros(2, 4)
+    o, scale = torch.full((2, 1, 32), 3.0), torch.full((2, 1), 0.5)
+    fq._ATTENTION.update(active=True, o=o)
+    try:
+        assert torch.equal(wrapped(t, cos, sin, 0, 4, inverse=False), t * 2)  # not the output's inverse RoPE
+        assert "cast" not in fq._ATTENTION
+        fq._ATTENTION.update(o=o, scale=scale)
+        assert torch.equal(wrapped(t, cos, sin, 0, 4, inverse=True), t * 2)
+        cast = fq._ATTENTION["cast"]
+    finally:
+        fq._ATTENTION.clear()
+    assert torch.equal(cast, fq.attention_output_fp32(torch.full((2, 1, 1, 32), 6.0), scale.view(2, 1, 1)))
+    assert torch.equal(cast, torch.full((2, 1, 1, 32), 3.0))
+    assert calls == [(torch.bfloat16, False), (torch.bfloat16, True), (torch.float32, True)]

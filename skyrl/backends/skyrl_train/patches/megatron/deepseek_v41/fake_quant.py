@@ -26,27 +26,42 @@ across), floored at 2^-22. They are only applied to BF16 values, which is assert
 Weights: every FP8 / MXFP4 weight of the release (``wq_a``, ``wkv``, ``wq_b``, ``wo_a``, ``wo_b``, the indexer's
 ``wq_b``, shared and routed experts, Engram ``wkv``) is replaced in the forward by the decode of what the weight sync
 exports from the current BF16 master (``bridge.requantize_like_release``: the export quantizer itself). At step 0
-the masters are exact decodes and both formats re-quantize them to the same values.
+the masters are exact decodes and both formats re-quantize them to the same values. A weight is decoded once per
+weight version and reused by every forward until the masters change or move (``weights_changed``, called by the
+Megatron strategy at each optimizer step, checkpoint load and offload / backload).
 
-Structure the engine imposes: the routed experts' FC2 input is the *unweighted* SwiGLU and the routing weight enters
-after FC2 (TRT-LLM-gen's finalize), so the experts run with unit probabilities and the FC2 rows are scaled by the
-probabilities afterwards (one BF16 rounding per row, as FC2's own output rounding).
+The engine's other rounding points (rows 2-5, 13-16, 22, 27-33): where the native trainer rounds a value to BF16
+that the engine keeps in FP32, the forward takes the engine's value, straight-through to the native one:
 
-Not reproduced (the remaining trainer / engine gap; none is a quantization point): the trainer's BF16 RoPE tables
-and BF16 RoPE outputs ahead of the window KV, the BF16 FC1 output and SwiGLU ahead of the routed FC2 quantizer (the
-engine keeps FP32), the normalized BF16 attention output ahead of its cast (the engine casts the unnormalized FP32
-O), the shared expert's double-rounded SwiGLU, every GEMM's accumulation order, the routed combine and the mHC / norm
-kernels.
+- mHC: FP32 coefficients (``fn`` read as TF32, the reference's ``rsqrt(mean(x^2) + rms_norm_eps)``), FP32 collapse
+  and residual update, each rounded once (``mhc_mappings``, ``_mhc_apply``).
+- RoPE in FP32 with FP32 cos / sin, rounded once (``_fp32_rope_tables``).
+- the compressor's GEMMs kept in FP32 through the pool and the norm (``_compressor_forward``).
+- the attention output: the engine's sparse attention program recomputed in FP32 (BF16 P, lazy running max), its
+  unnormalized output inverse-rotated in FP32 and cast with the normalization folded in (``attention_fp32``); the
+  BF16 FlashMLA output stays the gradient path.
+- the routed experts: FC1 kept in FP32, the clamped SwiGLU in FP32, unweighted (``_routed_fc2_input``); the routing
+  weight enters after FC2 in the FP32 finalize, so the experts run with unit probabilities and the dispatcher's
+  unpermute merges the FP32 probabilities (``_routed_experts_forward``, ``_combine_with_probs``).
+
+Not reproduced (none is a quantization point): every GEMM's accumulation order, the order of the attention's and
+the finalize's FP32 sums, the math functions' last bits (``rsqrt``, ``exp2``, the approximate reciprocal), the shared
+expert's double-rounded SwiGLU (native rounds the same two points), and, under tensor parallelism, ``wo_b``'s and
+the shared FC2's BF16 partial sums (the engine reduces FP32 partials).
 
 Training is unchanged otherwise: the optimizer, gradient dtypes and recompute see the BF16 masters; only the forward
-values change, and gradients pass straight through every quantizer. Under tensor / expert parallelism each rank
-quantizes its own shard, which equals the shard of the full tensor's quantization because every shard of a
-quantized dimension starts on a block edge (asserted).
+values change, and gradients pass straight through every quantizer: dgrad multiplies with the decoded weight, wgrad
+with the input before its quantizer (IsoExec's operand; ``wo_b`` takes its quantized input, as IsoExec does). With
+gradient-accumulation fusion the weight-gradient GEMMs accumulate into the masters' FP32 ``main_grad`` as for
+unquantized weights (``decoded_weight``). Under tensor / expert parallelism each rank quantizes its own shard, which
+equals the shard of the full tensor's quantization because every shard of a quantized dimension starts on a block
+edge (asserted).
 """
 
 import functools
 import math
 import os
+import weakref
 from contextlib import contextmanager
 
 import torch
@@ -140,6 +155,19 @@ def mxfp8_pow2_floor(x: torch.Tensor, block: int) -> torch.Tensor:
     return (_e4m3(v * _pow2(-e)) * _pow2(e)).flatten(-2)
 
 
+def attention_output_fp32(o: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """The engine's cast of its attention output (``lowbit_tile32``): ``o [..., heads, head_dim]`` the UNNORMALIZED FP32
+    output after the inverse RoPE, ``scale [..., heads]`` its normalization ``1 / (l + sink)``. Per 32 dims of one
+    head: ``amax = max(1e-4, max|o| * scale)``, the IEEE quotient ``amax / 448``, its exact power-of-two ceiling
+    ``2^e``, codes ``cvt.rn.satfinite.e4m3(o * (scale * 2^-e))``; returns the decoded values (normalized)."""
+    assert o.dtype == torch.float32 and scale.shape == o.shape[:-1], (o.dtype, tuple(scale.shape), tuple(o.shape))
+    v = _blocks(o, MX_BLOCK)
+    s = scale.float()[..., None, None]
+    amax = torch.clamp(v.abs().amax(dim=-1, keepdim=True) * s, min=1e-4)
+    e = _ceil_log2(amax / E4M3_MAX)
+    return (_e4m3(v * (s * _pow2(-e))) * _pow2(e)).flatten(-2)
+
+
 def _e2m1(q: torch.Tensor) -> torch.Tensor:
     """``cvt.rn.satfinite.e2m1`` of FP32 ``q``, as FP32 (sign kept, -0 included)."""
     a = q.abs()
@@ -231,51 +259,125 @@ def release_weight(weight: torch.Tensor, hf_param: str) -> torch.Tensor:
     return bridge.dequantize_like_release(hf_param, q_weight, q_scale, dtype=weight.dtype)
 
 
+class _WeightStraightThrough(torch.autograd.Function):
+    """Forward: ``value``, the decode of ``weight``; backward: the identity to ``weight``.
+
+    Under gradient-accumulation fusion TE (and megatron-core's own linears) accumulate the weight-gradient GEMM into
+    the FP32 ``main_grad`` of the tensor they were handed, mark that tensor ``grad_added_to_main_grad`` and return a
+    placeholder gradient. Handed this node's output (``decoded_weight``), they find the master's ``main_grad`` on it;
+    this backward moves the mark to the master before DDP's hook reads it, so the hook skips the placeholder as it
+    does for an unquantized weight. Without fusion the gradient passes through and the hook adds it."""
+
+    @staticmethod
+    def forward(ctx, weight, value):
+        out = value.view_as(value)
+        ctx.weight = weight
+        ctx.out = weakref.ref(out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        out = ctx.out()
+        if out is not None and getattr(out, "grad_added_to_main_grad", False):
+            ctx.weight.grad_added_to_main_grad = True
+        return grad, None
+
+
+def decoded_weight(weight: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """The tensor a linear multiplies with: ``value`` (the decode), straight-through to ``weight``, carrying
+    ``weight``'s ``main_grad`` and an unset ``grad_added_to_main_grad`` for gradient-accumulation fusion."""
+    assert value.shape == weight.shape and value.dtype == weight.dtype, (tuple(value.shape), value.dtype, weight.dtype)
+    if not (torch.is_grad_enabled() and weight.requires_grad):
+        return value
+    out = _WeightStraightThrough.apply(weight, value)
+    for attr in ("main_grad", "zero_out_wgrad"):
+        if hasattr(weight, attr):
+            setattr(out, attr, getattr(weight, attr))
+    if hasattr(weight, "grad_added_to_main_grad"):
+        out.grad_added_to_main_grad = False
+    return out
+
+
 class _WeightCache:
-    """Dequantized weights of the layer running now, reused by every MLP chunk and by the backward's MoE recompute.
-    Entries are cleared when a model forward starts (the weights may have stepped), when a forward without autograd
-    ends, and when the backward that used them finishes; at most one decoder layer's weights are held."""
+    """Decoded weights of one weight version.
+
+    A weight is decoded at its first forward after the weights change and reused by every later forward, MLP chunk
+    and recompute until ``invalidate`` (``weights_changed``: each optimizer step, checkpoint load and offload /
+    backload). An entry also records the weight's storage (pointer, shape, dtype), so a weight whose storage was
+    replaced is decoded afresh. Within one model forward a module's decoded weights (and their straight-through
+    nodes) are built once and shared by its MLP chunks; a recompute in the backward builds its own."""
 
     def __init__(self):
-        self.owner = None
-        self.values = {}
-        self.callback_task = None
+        self.generation = 0
+        self.forward = 0  # model forwards started (``run_forward``)
+        self.values = {}  # id(owner) -> (weakref(owner), stamp, decode); owner: a weight, or a grouped module
+        self.modules = {}  # id(module) -> (weakref(module), key, tensors handed to the module)
 
-    def clear(self):
-        self.owner = None
-        self.values = {}
+    def invalidate(self):
+        self.generation += 1
+        self.values.clear()
+        self.modules.clear()
 
-    def get(self, owner, key, tensors, compute):
-        if owner != self.owner:
-            self.clear()
-            self.owner = owner
-        task = torch._C._current_graph_task_id()
-        if task != -1 and task != self.callback_task:
-            self.callback_task = task
-            torch.autograd.Variable._execution_engine.queue_callback(self.clear)
-        stamp = tuple((t.data_ptr(), tuple(t.shape)) for t in tensors)
-        cached = self.values.get(key)
-        if cached is None or cached[0] != stamp:
+    def _lookup(self, owner, stamp, compute):
+        hit = self.values.get(id(owner))
+        if hit is None or hit[0]() is not owner or hit[1] != stamp:
+            self.values.pop(id(owner), None)  # free the stale decode before making the new one
             with torch.no_grad():
-                cached = (stamp, compute())
-            self.values[key] = cached
-        return cached[1]
+                hit = (weakref.ref(owner), stamp, compute())
+            self.values[id(owner)] = hit
+        return hit[2]
+
+    def decode(self, weight: torch.Tensor, compute) -> torch.Tensor:
+        stamp = (self.generation, _storage_stamp(weight))
+        return self._lookup(weight, stamp, compute)
+
+    def decode_group(self, module, weights, hf_param) -> torch.Tensor:
+        """A grouped linear's weights (one per local expert) decoded into one ``[E, N, K]`` tensor."""
+        stamp = (self.generation, tuple(_storage_stamp(w) for w in weights))
+        return self._lookup(module, stamp, lambda: torch.stack([_release_weight_like(w, hf_param) for w in weights]))
+
+    def module_weights(self, module, weights, hf_param):
+        grad = torch.is_grad_enabled()
+        key = (self.generation, self.forward, grad, torch._C._current_graph_task_id())
+        hit = self.modules.get(id(module))
+        if hit is not None and hit[0]() is module and hit[1] == key and len(hit[2]) == len(weights):
+            return hit[2]
+        if len(weights) > 1:
+            values = list(self.decode_group(module, weights, hf_param).unbind(0))
+        else:
+            values = [self.decode(w, functools.partial(_release_weight_like, w, hf_param)) for w in weights]
+        tensors = [decoded_weight(w, v) for w, v in zip(weights, values)] if grad else values
+        self.modules[id(module)] = (weakref.ref(module), key, tensors)
+        return tensors
+
+
+def _storage_stamp(weight):
+    return weight.data_ptr(), tuple(weight.shape), weight.dtype, weight.device
+
+
+def _release_weight_like(weight, hf_param):
+    return release_weight(weight.reshape(-1, weight.size(-1)), hf_param).view_as(weight)
 
 
 _CACHE = _WeightCache()
 
 
-def _fake_quant_weights(module, original, owner, hf_param):
+def weights_changed() -> None:
+    """Drop every decoded weight: the masters changed (optimizer step, checkpoint load) or moved (offload /
+    backload). The next forward decodes them afresh."""
+    _CACHE.invalidate()
+
+
+def _fake_quant_weights(module, original, hf_param):
     weights = original()
     if not ENABLED:
         return weights
-    values = _CACHE.get(
-        owner,
-        id(module),
-        weights,
-        lambda: [release_weight(w.reshape(-1, w.size(-1)), hf_param).view_as(w) for w in weights],
-    )
-    return [straight_through(w, v) for w, v in zip(weights, values)]
+    return list(_CACHE.module_weights(module, weights, hf_param))
+
+
+def _decoded_group(module) -> torch.Tensor:
+    """``[E, N, K]``: the decode of a grouped linear's weights (the values its forward multiplies), no autograd."""
+    return _CACHE.decode_group(module, module._dsv41_fq_weights(), module._dsv41_fq_hf_param)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -298,9 +400,108 @@ class _AttentionTorch:
             return torch.einsum(equation, *operands)
         o, w = operands  # [..., groups, group_dim], [groups, rank, group_dim] (a view of linear_o_group_proj)
         assert w.size(1) % MX_BLOCK == 0 and w.size(2) % MX_BLOCK == 0, f"wo_a shard {tuple(w.shape)} splits a block"
-        with torch.no_grad():
-            value = release_weight(w.reshape(-1, w.size(-1)), "attn.wo_a.weight").view_as(w)
-        return torch.einsum(equation, attention_output(o), straight_through(w, value))
+        param = w if w._base is None else w._base
+        value = _CACHE.decode(param, functools.partial(_release_weight_like, w, "attn.wo_a.weight")).view_as(w)
+        cast = _ATTENTION.pop("cast", None)
+        if cast is None:  # no FP32 output recorded (the unfused attention kernel): cast the BF16 output
+            cast = attention_output(o)
+        else:
+            assert cast.numel() == o.numel(), (tuple(cast.shape), tuple(o.shape))
+            cast = straight_through(o, cast.view(o.shape).to(o.dtype))
+        return torch.einsum(equation, cast, decoded_weight(w, value))
+
+
+# The running V4.1 attention forward's FP32 output (rows 22c-22h): "o" (unnormalized) and "scale" from the sparse
+# attention (``attention_fp32``), "cast" after the inverse RoPE (``_inverse_rope``); ``_AttentionTorch.einsum`` takes
+# the cast.
+_ATTENTION = {}
+_LOG2E = 1.44269504  # the FP32 log2(e) of the engine's kernel (CUDART_L2E_F, FlashMLA's LOG_2_E)
+_TILE = 64  # list slots per softmax step
+_RESCALE_THRESHOLD = 6.0  # log2 units
+
+
+def _bmm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a @ b`` of BF16 batches with FP32 accumulation and output."""
+    if a.is_cuda:
+        return torch.bmm(a, b, out_dtype=torch.float32)
+    return a.float() @ b.float()
+
+
+def _slot_order(groups) -> torch.Tensor:
+    """The engine's list ``[b, sq, slots]`` from the attention's index groups ``[b, sq, k]`` (-1 = none): the window as
+    built (ascending, its pads after), then the compressed top-k in ascending position order with its pads after (the
+    indexer top-k emits ascending positions; native's ``topk`` is ordered by score)."""
+    window, *compressed = groups
+    big = torch.iinfo(torch.int32).max
+    ordered = [torch.where(g < 0, big, g.int()).sort(dim=-1).values for g in compressed]
+    return torch.cat([window.int(), *(torch.where(g == big, -1, g) for g in ordered)], dim=-1)
+
+
+def attention_fp32(out, query, kv, sink, groups, softmax_scale, rows_per_chunk=256) -> None:
+    """Rows 22c-22h: the engine's sparse attention never rounds its output to BF16; FlashMLA's prefill (``out``, the
+    trainer's output and its gradient path) normalizes it and rounds it to BF16 before the inverse RoPE and the cast.
+    Recompute the engine's program (``dualrail_attn_lowbit``, vLLM's mega attention) from the same operands: query
+    ``[sq, b, h, d]`` (RoPE applied, BF16), KV ``[skv, b, d]`` (K = V), the index groups ``[b, sq, k]`` (window,
+    compressed; -1 = none) in the engine's slot order (``_slot_order``). Per 64-slot step: ``m_t`` = the step's max score times
+    ``c = scale * log2 e``; the running max moves only when ``m_t`` exceeds it by more than 6 (then ``O`` and ``l`` are
+    rescaled by ``2^(m - m')``); ``P = bf16(2^(S c - m))``; ``l`` sums the FP32 ``P``; ``O += P V`` (BF16 operands,
+    FP32). Keeps the unnormalized ``O`` and ``1 / (l + 2^(sink log2 e - m))`` for ``_inverse_rope`` and the cast. Runs
+    only inside a fake-quant attention forward."""
+    if not (ENABLED and _ATTENTION.get("active")):
+        return
+    with torch.no_grad():
+        sq, b, heads, _ = query.shape
+        dv = out.size(-1) // heads
+        dev = query.device
+        log2e = torch.tensor(_LOG2E, dtype=torch.float32)
+        c = torch.tensor(softmax_scale * float(log2e), dtype=torch.float32, device=dev)  # host FP64 product, FP32
+        sink_l2 = sink.detach().float() * log2e.to(dev)
+        idxs = _slot_order(groups)
+        pad = -idxs.size(-1) % _TILE
+        o = torch.empty(sq, b, heads, dv, dtype=torch.float32, device=dev)
+        scale = torch.empty(sq, b, heads, dtype=torch.float32, device=dev)
+        for bi in range(b):
+            kv_b = kv[:, bi]
+            for start in range(0, sq, rows_per_chunk):
+                rows = slice(start, start + rows_per_chunk)
+                idx = torch.nn.functional.pad(idxs[bi, rows].long(), (0, pad), value=-1)  # [r, steps * 64]
+                r = idx.size(0)
+                kvg = kv_b[idx.clamp(min=0)]  # [r, slots, d] BF16
+                scores = _bmm_fp32(query[rows, bi], kvg.transpose(1, 2))  # [r, h, slots]
+                scores = scores.masked_fill((idx < 0)[:, None, :], float("-inf")).view(r, heads, -1, _TILE)
+                step_max = scores.amax(dim=-1) * c  # [r, h, steps]
+                m = torch.full((r, heads), -1e30, dtype=torch.float32, device=dev)
+                acc = torch.zeros(r, heads, dv, dtype=torch.float32, device=dev)
+                l = torch.zeros(r, heads, dtype=torch.float32, device=dev)
+                for t in range(scores.size(2)):
+                    rescale = (step_max[..., t] - m) > _RESCALE_THRESHOLD
+                    new = torch.where(rescale, torch.maximum(step_max[..., t], m), m)
+                    a = torch.where(rescale, torch.exp2(m - new), torch.ones_like(m))
+                    m = new
+                    # exp2(fma(S, c, -m)): the product is exact in FP64, one rounding to FP32 after the add
+                    p = torch.exp2((scores[:, :, t].double() * c.double() - m.double()[..., None]).float())
+                    l = l * a + p.sum(dim=-1)
+                    acc = acc * a[..., None] + _bmm_fp32(p.bfloat16(), kvg[:, t * _TILE : (t + 1) * _TILE, :dv])
+                o[rows, bi] = acc
+                scale[rows, bi] = torch.where(l == 0, 0.0, 1.0 / (l + torch.exp2(sink_l2 - m)))
+        _ATTENTION["o"], _ATTENTION["scale"] = o, scale
+
+
+def _inverse_rope(rope):
+    """megatron-core's out-of-place fused RoPE; on the attention output (``inverse``) it also inverse-rotates the
+    unnormalized FP32 output (FP32 tables, ``_fp32_rope_tables``) and casts it as the engine does."""
+
+    def wrapped(t, cos, sin, *args, **kwargs):
+        out = rope(t, cos, sin, *args, **kwargs)
+        o = _ATTENTION.pop("o", None)
+        if o is not None and kwargs.get("inverse"):
+            assert cos.dtype == torch.float32 and o.numel() == t.numel(), (cos.dtype, tuple(o.shape), tuple(t.shape))
+            with torch.no_grad():
+                roped = rope(o.view(t.shape), cos, sin, *args, **kwargs)
+                _ATTENTION["cast"] = attention_output_fp32(roped, _ATTENTION.pop("scale").view(t.shape[:-1]))
+        return out
+
+    return wrapped
 
 
 @contextmanager
@@ -309,12 +510,16 @@ def _wo_a_fake_quant():
         deepseek_v4_hybrid_attention as dsv4_attn,
     )
 
-    original = dsv4_attn.torch
+    original, rope = dsv4_attn.torch, dsv4_attn.fused_mla_rope_out_of_place
     dsv4_attn.torch = _AttentionTorch()
+    dsv4_attn.fused_mla_rope_out_of_place = _inverse_rope(rope)
+    _ATTENTION.clear()
+    _ATTENTION["active"] = True
     try:
         yield
     finally:
-        dsv4_attn.torch = original
+        _ATTENTION.clear()
+        dsv4_attn.torch, dsv4_attn.fused_mla_rope_out_of_place = original, rope
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -343,16 +548,38 @@ def _layer_of(name: str):
     return n, n // 2
 
 
-def _input_pre_hook(rule):
+def _input_pre_hook(rule, wgrad_on_input):
+    """The linear's input quantizer. ``wgrad_on_input``: the weight gradient multiplies the pre-quantization input
+    (IsoExec's straight-through backward: ``dW = dY^T X``), not the quantized one the forward multiplied; the
+    linear saves the tensor it was handed for its weight gradient, so ``_input_post_hook`` puts ``X`` in it once
+    the forward GEMM has run."""
     quantize = _ACTIVATION_RULES[rule]
 
     def hook(module, args):
         if not ENABLED:
             return None
         assert args, "fake quant expects the linear's input as its first positional argument"
-        return (_fq(args[0], quantize), *args[1:])
+        x = args[0]
+        # Set by the routed experts: the engine's FC2 input and the pre-quantization operand of FC2's weight gradient.
+        value, operand = module.__dict__.pop("_dsv41_fq_input", (None, x))
+        if value is None:
+            with torch.no_grad():
+                value = quantize(x.detach()).to(x.dtype)
+        assert value.shape == x.shape and value.dtype == x.dtype, (tuple(value.shape), tuple(x.shape))
+        q = straight_through(x, value)
+        if wgrad_on_input and torch.is_grad_enabled() and any(w.requires_grad for w in module._dsv41_fq_weights()):
+            module._dsv41_fq_wgrad_operand = (q, operand)
+        return (q, *args[1:])
 
     return hook
+
+
+def _input_post_hook(module, args, output):
+    pending = module.__dict__.pop("_dsv41_fq_wgrad_operand", None)
+    if pending is not None:
+        q, operand = pending
+        # Not through autograd: the forward's quantized values are consumed; only the saved operand changes.
+        q.data.copy_(operand.detach())
 
 
 def _check_blocks(name, module, gated):
@@ -365,20 +592,215 @@ def _check_blocks(name, module, gated):
         )
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# The engine's precision between its quantization points (``docs/v41-native-precision.md`` rows 2-5, 12-16, 22b,
+# 28-33, 41): FP32 where the engine keeps FP32, one BF16 rounding where it rounds once. Each replaces a BF16 value of
+# the native forward by the engine's (straight-through) or runs the step in FP32; the backward is the native one.
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def tf32_rne(x: torch.Tensor) -> torch.Tensor:
+    """FP32 ``x`` rounded to TF32 (10 explicit mantissa bits), round-to-nearest-even, as FP32."""
+    assert x.dtype == torch.float32
+    bits = x.view(torch.int32)
+    bits = (bits + 0xFFF + ((bits >> 13) & 1)) & ~0x1FFF
+    return bits.view(torch.float32)
+
+
+def mhc_mappings(module, x: torch.Tensor):
+    """The engine's mHC coefficients (rows 2-3), FP32 and not rounded: ``fn`` rounded RN-even to TF32 (the MMA's
+    operand read; BF16 ``x`` is exact in TF32), FP32 mixes, ``rsqrt(mean(x^2) + rms_norm_eps)`` over the flattened
+    streams (megatron-core's ``1 / (rms + 1e-6)`` is not the reference's), FP32 sigmoid / Sinkhorn. megatron-core
+    casts the three to BF16 before applying them; ``_mhc_apply`` keeps them FP32. The projection is computed here on
+    both of megatron-core's paths (its fused kernel takes the same eps); the module's sigmoid and Sinkhorn ops run."""
+    s, b, _ = x.shape
+    x32 = x.reshape(s * b, -1).float()
+    fn = module.mapping_proj.weight
+    with torch.no_grad():
+        fn_tf32 = tf32_rne(fn.detach())
+    fn = straight_through(fn, fn_tf32)
+    proj = torch.matmul(x32, fn.t())
+    r = torch.rsqrt(x32.square().mean(dim=-1, keepdim=True) + module.config.layernorm_epsilon)
+    h_pre, h_post, h_res = module._compute_h(proj.view(s, b, -1), r.view(s, b, 1))
+    h_res = module._sinkhorn_op(h_res.view(s, b, module.n, module.n), module.sinkhorn_iterations, module.sinkhorn_eps)
+    return h_pre, h_post, h_res
+
+
+@torch.compile
+def _mhc_collapse(x: torch.Tensor, h_pre: torch.Tensor) -> torch.Tensor:
+    """Row 4: ``bf16(sum_j pre_j * x_j)`` in FP32 over the streams ``x [s, b, n, C]``."""
+    return (x.float() * h_pre.unsqueeze(-1)).sum(dim=2).to(x.dtype)
+
+
+@torch.compile
+def _mhc_post(h_res, residual, h_post, x, bias):
+    """Row 5: ``bf16(post_i * out + sum_j comb[j, i] * x_j)`` in FP32 (``residual [s, b, n, C]``, ``x [s, b, C]``)."""
+    y = h_post.unsqueeze(-1) * x.unsqueeze(2).float()
+    if bias is not None:
+        y = y + h_post.unsqueeze(-1) * bias.float()
+    y = y + (h_res.unsqueeze(-1) * residual.unsqueeze(3).float()).sum(dim=2)
+    return y.to(x.dtype)
+
+
+def _mhc_apply(module):
+    """FP32 collapse and residual update of one ``HyperConnectionModule`` (its coefficients: ``mhc_mappings``)."""
+    aggregate_op, post_op = module._h_aggregate_op, module._h_post_bda_op
+
+    def aggregate(x, h_pre):
+        return _mhc_collapse(x, h_pre) if ENABLED else aggregate_op(x, h_pre)
+
+    def post(h_res, residual, h_post, x, bias):
+        return _mhc_post(h_res, residual, h_post, x, bias) if ENABLED else post_op(h_res, residual, h_post, x, bias)
+
+    module._h_aggregate_op = aggregate
+    module._h_post_bda_op = post
+
+
+def _fp32_rope_tables(rope):
+    """The engine rotates in FP32 with FP32 cos / sin (rows 12, 16, 18-19, 22b) and rounds the result once; the fused
+    MLA RoPE kernel does exactly that when handed FP32 tables (megatron-core hands it the activation dtype's)."""
+    get = rope.get_cached_cos_sin
+
+    @functools.wraps(get)
+    def wrapped(seq_len, *args, **kwargs):
+        if ENABLED:
+            if len(args) >= 2:
+                args = (args[0], torch.float32, *args[2:])
+            else:
+                kwargs["dtype"] = torch.float32
+        return get(seq_len, *args, **kwargs)
+
+    rope.get_cached_cos_sin = wrapped
+
+
+def _mm_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a @ b`` of BF16 operands accumulated and returned in FP32 (cuBLAS ``CUBLAS_COMPUTE_32F``, no BF16 rounding).
+    CPU (tests): the same products in FP32."""
+    if a.is_cuda:
+        return torch.mm(a, b, out_dtype=torch.float32)
+    return a.float() @ b.float()
+
+
+def _grouped_mm_fp32(x: torch.Tensor, w: torch.Tensor, counts: list) -> torch.Tensor:
+    """Per expert ``e``: its ``counts[e]`` rows of ``x [T, K]`` times ``w[e]^T`` (``w [E, N, K]``), FP32 out: TE's
+    grouped GEMM (the routed experts' own, ``TN``) writing an FP32 output (torch's ``grouped_mm`` requires the input
+    dtype). CPU (tests): per-expert FP32 products."""
+    if not x.is_cuda:
+        return torch.cat([_mm_fp32(r, we.t()) for r, we in zip(x.split(counts), w)])
+    from transformer_engine.pytorch.cpp_extensions import general_grouped_gemm
+
+    out = torch.empty(x.size(0), w.size(1), dtype=torch.float32, device=x.device)
+    general_grouped_gemm(list(w.unbind(0)), list(x.split(counts)), [out], [None] * len(counts), torch.float32,
+                         single_output=True, m_splits=counts)
+    return out
+
+
+def _compressor_forward(compressor):
+    """Rows 13-15: the ``[wkv | wgate]`` GEMM's FP32 result is not rounded; the pool (ratio > 1) and the RMSNorm run
+    on it in FP32 and round the latent to BF16 once (the native compressor rounds each GEMM to BF16 first)."""
+    forward = compressor.forward
+
+    @functools.wraps(forward)
+    def wrapped(x, *args):
+        latent = forward(x, *args)
+        if not ENABLED or latent is None:
+            return latent
+        with torch.no_grad():
+            value = _compressor_latent(compressor, x.detach(), *args)
+        return straight_through(latent, value)
+
+    return wrapped
+
+
+def _compressor_latent(compressor, x, packed=None):
+    """``CSA2Compressor.forward`` in FP32 to its BF16 latent; ``packed``: a packed stream's per-document groups."""
+    sq, b, hidden = x.shape
+    rows = x.reshape(-1, hidden)
+    kv = _mm_fp32(rows, compressor.linear_wkv.weight.t()).view(sq, b, -1)
+    ratio = compressor.compress_ratio
+    if ratio > 1:
+        score = _mm_fp32(rows, compressor.linear_wgate.weight.t()).view(sq, b, -1)
+        n_c = sq // ratio if packed is None else packed.count
+        if packed is not None and packed.rows is not None:
+            kv, score = kv.index_select(0, packed.rows), score.index_select(0, packed.rows)
+        kv = kv[: n_c * ratio].view(n_c, ratio, b, -1)
+        score = score[: n_c * ratio].view(n_c, ratio, b, -1)
+        kv = (kv * torch.softmax(score, dim=1)).sum(dim=1)
+    norm = compressor.norm
+    assert not getattr(norm, "zero_centered_gamma", False)
+    y = kv * torch.rsqrt(kv.square().mean(dim=-1, keepdim=True) + norm.eps) * norm.weight.float()
+    return y.to(x.dtype)
+
+
+def _routed_fc2_input(experts, hidden, tokens_per_expert):
+    """Rows 27-30: FC1 of ``q_fi(x)`` with the decoded weights, kept in FP32; the clamped SwiGLU in FP32, unweighted;
+    ``q_fi`` of the FP32 result. The native experts round FC1 and the SwiGLU to BF16 before the quantizer. Returns
+    ``(FC2 input, FC2 weight-gradient operand)``."""
+    config = experts.config
+    assert config.gated_linear_unit and config.activation_func is torch.nn.functional.silu
+    assert not getattr(config, "glu_linear_offset", 0.0), "glu_linear_offset"
+    assert getattr(config, "activation_func_tanh_clamp_scale", None) is None
+    w13 = _decoded_group(experts.linear_fc1)  # [E, 2I, H]
+    xq = mxfp8_fi(hidden).to(hidden.dtype)
+    counts = [int(c) for c in torch.as_tensor(tokens_per_expert).reshape(-1).tolist()]
+    assert len(counts) == w13.size(0) and sum(counts) == hidden.size(0), (len(counts), tuple(w13.shape))
+    proj = _grouped_mm_fp32(xq, w13, counts)
+    if config.moe_mlp_glu_interleave_size is not None:
+        proj = experts._remove_glu_interleaving(proj, config.moe_mlp_glu_interleave_size)
+    gate, up = torch.chunk(proj, 2, dim=-1)
+    limit = config.activation_func_clamp_value
+    if limit is not None:
+        gate = gate.clamp(max=limit)
+        up = up.clamp(min=-limit, max=limit)
+    h = torch.nn.functional.silu(gate) * up
+    # FC2's input, and its weight gradient's operand: the pre-quantization h in BF16 (IsoExec's ``dW2 = dE^T h``).
+    return mxfp8_fi(h).to(hidden.dtype), h.to(hidden.dtype)
+
+
 def _routed_experts_forward(experts):
-    """The engine's FC2 input is the unweighted SwiGLU and the routing weight scales FC2's BF16 rows (TRT-LLM-gen's
-    finalize): run the experts with unit probabilities and scale their output rows."""
+    """The engine's FC2 input is ``q_fi`` of the FP32, unweighted SwiGLU (``_routed_fc2_input``), and the routing
+    weight enters after FC2, in the finalize (``_combine_with_probs``): run the experts with unit probabilities, FC2
+    on the engine's input, and return the unweighted BF16 FC2 rows."""
     forward = experts.forward
 
     @functools.wraps(forward)
     def wrapped(hidden, tokens_per_expert, permuted_probs, *args, **kwargs):
         if not ENABLED:
             return forward(hidden, tokens_per_expert, permuted_probs, *args, **kwargs)
-        output, bias = forward(hidden, tokens_per_expert, torch.ones_like(permuted_probs), *args, **kwargs)
+        with torch.no_grad():
+            experts.linear_fc2._dsv41_fq_input = _routed_fc2_input(experts, hidden.detach(), tokens_per_expert)
+        try:
+            output, bias = forward(hidden, tokens_per_expert, torch.ones_like(permuted_probs), *args, **kwargs)
+        finally:
+            experts.linear_fc2.__dict__.pop("_dsv41_fq_input", None)
         assert bias is None and output.size(0) == permuted_probs.size(0)
-        return (output.float() * permuted_probs.unsqueeze(-1).float()).to(output.dtype), bias
+        return output, bias
 
     return wrapped
+
+
+def _combine_with_probs(dispatcher):
+    """Row 33: the finalize sums ``w_k * row_k`` over a token's routes in FP32 and rounds once. The dispatcher's
+    unpermute does exactly that given the routing probabilities (TE's ``moe_unpermute`` with merging probs; the
+    unfused one promotes to FP32), so hand them to it; the experts return unweighted rows."""
+    from megatron.core.transformer.moe import token_dispatcher
+
+    combine = dispatcher.combine_postprocess
+
+    @functools.wraps(combine)
+    def wrapped(hidden_states):
+        if not ENABLED:
+            return combine(hidden_states)
+        probs = dispatcher.probs
+        assert probs.dtype == torch.float32, f"routing probabilities in {probs.dtype}; {RECIPE} needs FP32"
+        unpermute = token_dispatcher.unpermute
+        token_dispatcher.unpermute = functools.partial(unpermute, probs=probs)
+        try:
+            return combine(hidden_states)
+        finally:
+            token_dispatcher.unpermute = unpermute
+
+    dispatcher.combine_postprocess = wrapped
 
 
 def _attention_forward(attention):
@@ -398,24 +820,47 @@ def install(model) -> None:
     """Install every quantization point on a V4.1 ``HybridModel``. Idempotent."""
     if getattr(model, "_dsv41_fake_quant", False):
         return
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+    from megatron.core.transformer.hyper_connection import HyperConnectionModule
     from megatron.core.transformer.moe.experts import TEGroupedMLP
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.moe.token_dispatcher import MoEAlltoAllTokenDispatcher
 
     from skyrl.backends.skyrl_train.patches.megatron.deepseek_v41.attention import (
+        CSA2Compressor,
         DSv41HybridSelfAttention,
     )
 
     config = model.config
-    # TE must return the weight gradient to the straight-through node, not add it to main_grad behind its back.
-    assert not config.gradient_accumulation_fusion, f"{RECIPE} fake quant needs gradient_accumulation_fusion=False"
+    # Gradient-accumulation fusion is supported (``decoded_weight``); a deferred weight-gradient GEMM is not.
     assert not getattr(config, "delay_wgrad_compute", False), f"{RECIPE} fake quant needs delay_wgrad_compute=False"
     assert not getattr(config, "moe_apply_probs_on_input", False), f"{RECIPE} applies the routing weight after FC2"
+    assert config.apply_rope_fusion, f"{RECIPE} fake quant rotates with the fused MLA RoPE kernel (FP32 tables)"
     glu_interleave = getattr(config, "moe_mlp_glu_interleave_size", None)
     assert glu_interleave is None or glu_interleave % MX_BLOCK == 0, "gate / up interleave splits a 32 x 32 block"
     counts = {}
+
+    def count(key):
+        counts[key] = counts.get(key, 0) + 1
+
+    ropes = set()
     for name, module in model.named_modules():
+        if isinstance(module, RotaryEmbedding) and id(module) not in ropes:
+            ropes.add(id(module))
+            _fp32_rope_tables(module)
+            count("rope")
+        if isinstance(module, HyperConnectionModule):
+            _mhc_apply(module)
+            count("mhc")
+        if isinstance(module, CSA2Compressor):
+            module.forward = _compressor_forward(module)
+            count("compressor")
+        if isinstance(module, MoELayer):
+            assert isinstance(module.token_dispatcher, MoEAlltoAllTokenDispatcher), type(module.token_dispatcher)
+            _combine_with_probs(module.token_dispatcher)
         if isinstance(module, DSv41HybridSelfAttention):
             module.forward = _attention_forward(module)
-            counts["wo_a"] = counts.get("wo_a", 0) + 1
+            count("wo_a")
             continue
         if isinstance(module, TEGroupedMLP):
             assert not module._with_fused_impl, "the TE op-fuser MoE path bypasses the FC2 input quantizer"
@@ -424,26 +869,24 @@ def install(model) -> None:
         if point is None:
             continue
         hf_suffix, rule, gated = point
-        hybrid_layer, layer_id = _layer_of(name)
+        _, layer_id = _layer_of(name)
         _check_blocks(name, module, gated)
         original = module._get_weight_tensors
-        module._get_weight_tensors = functools.partial(
-            _fake_quant_weights, module, original, hybrid_layer, f"layers.{layer_id}.{hf_suffix}"
-        )
-        module.register_forward_pre_hook(_input_pre_hook(rule))
-        counts[hf_suffix] = counts.get(hf_suffix, 0) + 1
+        module._dsv41_fq_weights = original
+        module._dsv41_fq_hf_param = f"layers.{layer_id}.{hf_suffix}"
+        module._get_weight_tensors = functools.partial(_fake_quant_weights, module, original, module._dsv41_fq_hf_param)
+        # wo_b's weight gradient multiplies its quantized input, as IsoExec's (wo_a's output is never BF16 there).
+        module.register_forward_pre_hook(_input_pre_hook(rule, wgrad_on_input=hf_suffix != "attn.wo_b.weight"))
+        module.register_forward_hook(_input_post_hook)
+        count(hf_suffix)
     assert counts.get("wo_a"), "no DeepSeek-V4.1 attention found to fake-quantize"
     model._dsv41_fake_quant = True
     logger.info(f"DeepSeek-V4.1 fake quant ({RECIPE}): {sorted(counts.items())}")
 
 
 def run_forward(model, forward):
-    """Run ``forward()`` (one ``HybridModel.forward``) with fake quantization: install once, decode the weights afresh
-    (an optimizer step may have changed them), and drop the decodes after a forward no backward will follow."""
+    """Run ``forward()`` (one ``HybridModel.forward``) with fake quantization: install once; the weights decoded for
+    the current weight version are reused (``weights_changed`` drops them)."""
     install(model)
-    _CACHE.clear()
-    try:
-        return forward()
-    finally:
-        if not torch.is_grad_enabled():
-            _CACHE.clear()
+    _CACHE.forward += 1
+    return forward()

@@ -592,9 +592,12 @@ class CompressedSparseAttention2(MegatronModule):
         groups = (window_idxs,) if compressed_idxs is None else (window_idxs, compressed_idxs)
         if self.use_fused_kernels:
             flat_idxs, topk_length = build_flat_topk_idxs(*groups, batch_size=b, compact=True)
-            return csa_sparse_attn(
+            out = csa_sparse_attn(
                 query, kv_full, self.attn_sink.float(), flat_idxs, self.softmax_scale, topk_length=topk_length
             )
+            if FAKE_QUANT_KV == fake_quant.RECIPE:  # the engine casts its FP32 output: recompute it
+                fake_quant.attention_fp32(out, query, kv_full, self.attn_sink, groups, self.softmax_scale)
+            return out
         topk_idxs = torch.cat(groups, dim=-1).int()
         return unfused_compressed_sparse_attn(query, kv_full, self.attn_sink.float(), topk_idxs, self.softmax_scale)
 

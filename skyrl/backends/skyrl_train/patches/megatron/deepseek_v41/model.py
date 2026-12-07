@@ -87,9 +87,10 @@ def apply_deepseek_v41_patches() -> bool:
 
     @functools.wraps(compute_mappings)
     def delayed_compute_mappings(self, x):
-        h_pre, h_post, h_res = compute_mappings(self, x)
         if not is_v41(self.config):
-            return h_pre, h_post, h_res
+            return compute_mappings(self, x)
+        # Fake quant keeps the engine's FP32 coefficients (megatron-core rounds them to BF16).
+        h_pre, h_post, h_res = (fake_quant.mhc_mappings if fake_quant.ENABLED else compute_mappings)(self, x)
         state = forward_state()
         used = getattr(state, "pending_pre", None)
         if used is None:
