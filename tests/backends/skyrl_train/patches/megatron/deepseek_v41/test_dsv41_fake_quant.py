@@ -6,6 +6,8 @@ epilogue, FlashMLA's output cast), with E4M3 / E2M1 rounding by nearest-value se
 (ties to the even code, saturating). Weights are checked against the weight sync's own export hook.
 """
 
+import contextlib
+
 import numpy as np
 import pytest
 import torch
@@ -963,6 +965,58 @@ def test_row_parallel_reduces_fp32_partials(monkeypatch, fused):
         assert master.grad_added_to_main_grad and torch.allclose(master.main_grad.double(), want, rtol=1e-5, atol=1e-4)
     else:
         assert torch.allclose(master.grad.double(), want, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_overlapped_shared_expert_reduces_like_the_row_parallel_linear(monkeypatch, fused):
+    # moe_shared_expert_overlap: FC2 (no TE parallel mode) returns the FP32 partial, post_forward_comm reduces it
+    # (``_ReduceFP32``); outputs and gradients are bitwise those of the fused row-parallel linear.
+    seq, n, k = 16, 64, 128
+    x0, x1, w0, w1, dy1 = _two_rank_row_parallel(monkeypatch, seq, n, k)
+    dy0 = torch.randn(seq // 2, 1, n).bfloat16()
+    runs = []
+    for overlapped in (False, True):
+        x = x0.clone().requires_grad_()
+        master = w0.clone().requires_grad_()
+        if fused:
+            master.main_grad = torch.zeros(n, k // 2)
+            master.grad_added_to_main_grad = False
+        if overlapped:
+            part = fq._RowParallelFP32.apply(x, master, None, True, fused, False, False)
+            assert part.dtype == torch.float32 and part.shape == (seq, 1, n)
+            out = fq._ReduceFP32.apply(part, None, True, torch.bfloat16)
+        else:
+            out = fq._RowParallelFP32.apply(x, master, None, True, fused, False)
+        out.backward(dy0)
+        runs.append((out, x.grad, master.main_grad if fused else master.grad))
+    (out, dx, dw), (out2, dx2, dw2) = runs
+    assert out2.dtype == torch.bfloat16 and torch.equal(out, out2) and torch.equal(dx, dx2) and torch.equal(dw, dw2)
+
+
+def test_overlapped_post_forward_comm_follows_the_switch(monkeypatch):
+    shared_experts = pytest.importorskip("megatron.core.transformer.moe.shared_experts", reason="needs megatron-core")
+    seq, n, k = 8, 32, 64
+    x0, x1, w0, w1, _ = _two_rank_row_parallel(monkeypatch, seq, n, k)
+    p1 = fq._mm_fp32(x1.reshape(seq, -1), w1.t()).view(seq, 1, n)
+    state = shared_experts.SharedExpertState
+    shared = shared_experts.SharedExpertMLP.__new__(shared_experts.SharedExpertMLP)
+    torch.nn.Module.__init__(shared)
+    shared.config = type("Config", (), {"moe_shared_expert_overlap": True, "sequence_parallel": True})()
+    shared.linear_fc2 = type("FC2", (), {"parallel_mode": None, "_dsv41_fq_out_dtype": torch.bfloat16})()
+    shared.tp_group, shared.stream = None, torch.cuda.current_stream() if torch.cuda.is_available() else None
+    calls = []
+    shared.post_forward_comm = lambda: calls.append("megatron")
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+    comm = fq._overlapped_post_forward_comm(shared)
+    monkeypatch.setattr(fq, "ENABLED", False)
+    comm()
+    assert calls == ["megatron"]
+    monkeypatch.setattr(fq, "ENABLED", True)
+    part = fq._mm_fp32(x0.reshape(seq, -1), w0.t()).view(seq, 1, n)
+    shared._overlap_state, shared.cached_fc2_output = state.FC2_FORWARD_DONE, part
+    comm()
+    assert calls == ["megatron"] and shared._overlap_state == state.POST_FORWARD_COMM_DONE
+    assert shared.cached_fc2_output is None and torch.equal(shared.cached_output, (part + p1)[: seq // 2].bfloat16())
 
 
 def test_row_parallel_forward_follows_the_switch(monkeypatch):

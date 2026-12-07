@@ -650,27 +650,33 @@ class _RowParallelFP32(torch.autograd.Function):
     the partial product in FP32, summed over the TP group in FP32 (reduce-scattered along dim 0 under sequence
     parallelism, else all-reduced), rounded once to ``x``'s dtype. The backward is TE's: all-gather of ``dy`` under
     sequence parallelism, ``dx = dy W``, ``dW = dy^T x`` accumulated into ``weight.main_grad`` in FP32 under
-    gradient-accumulation fusion (TE's dummy-gradient protocol for megatron-core's DDP), else returned."""
+    gradient-accumulation fusion (TE's dummy-gradient protocol for megatron-core's DDP), else returned.
+
+    ``reduce`` False: the FP32 partial product alone, for a linear whose TP reduction runs elsewhere (megatron-core's
+    overlapped shared expert reduces it in ``post_forward_comm``, ``_ReduceFP32``); its ``dy`` is then the FP32 copy
+    of ``_ReduceFP32``'s gradient, BF16 values."""
 
     @staticmethod
-    def forward(ctx, x, weight, group, sequence_parallel, fuse_wgrad, overwrite_main_grad):
+    def forward(ctx, x, weight, group, sequence_parallel, fuse_wgrad, overwrite_main_grad, reduce=True):
         part = _mm_fp32(x.reshape(-1, x.size(-1)), weight.t()).view(*x.shape[:-1], weight.size(0))
-        out = _reduce_scatter(part, group) if sequence_parallel else _all_reduce(part, group)
         ctx.save_for_backward(x, weight)  # ``x`` itself: the input hook may swap in the wgrad operand afterwards
         ctx.weight_ref = weakref.ref(weight)
-        ctx.group, ctx.sequence_parallel = group, sequence_parallel
+        ctx.group, ctx.sequence_parallel, ctx.reduce = group, sequence_parallel, reduce
         ctx.fuse_wgrad, ctx.overwrite_main_grad = fuse_wgrad, overwrite_main_grad
-        return out.to(x.dtype)
+        if not reduce:
+            return part
+        return _reduce_fp32(part, group, sequence_parallel).to(x.dtype)
 
     @staticmethod
     def backward(ctx, dy):
         x, weight = ctx.saved_tensors
-        if ctx.sequence_parallel:
+        if ctx.reduce and ctx.sequence_parallel:
             dy = _all_gather(dy, ctx.group)
+        dy = dy.to(x.dtype)  # exact: ``_ReduceFP32`` hands back its BF16 gradient as FP32
         dy2, x2 = dy.reshape(-1, dy.size(-1)), x.reshape(-1, x.size(-1))
         dx = (dy2 @ weight).view_as(x) if ctx.needs_input_grad[0] else None
         if not ctx.needs_input_grad[1]:
-            return dx, None, None, None, None, None
+            return dx, None, None, None, None, None, None
         handed = ctx.weight_ref()
         if ctx.fuse_wgrad and handed is not None and getattr(handed, "main_grad", None) is not None:
             main_grad = handed.main_grad
@@ -683,18 +689,45 @@ class _RowParallelFP32(torch.autograd.Function):
             if hasattr(handed, "grad_added_to_main_grad"):
                 handed.grad_added_to_main_grad = True
                 make = torch.zeros if getattr(handed, "zero_out_wgrad", False) else torch.empty
-                return dx, make(handed.shape, dtype=handed.dtype, device=handed.device), None, None, None, None
-            return dx, None, None, None, None, None
-        return dx, dy2.t() @ x2, None, None, None, None
+                return dx, make(handed.shape, dtype=handed.dtype, device=handed.device), None, None, None, None, None
+            return dx, None, None, None, None, None, None
+        return dx, dy2.t() @ x2, None, None, None, None, None
 
 
-def _row_parallel_fp32_forward(module):
-    """``forward`` of a megatron-core ``TERowParallelLinear`` at TP > 1: ``_RowParallelFP32`` with fake quant on (the
-    input already quantized by its pre-hook, the decoded weight from ``_get_weight_tensors``), TE's otherwise."""
+def _reduce_fp32(part: torch.Tensor, group, sequence_parallel: bool) -> torch.Tensor:
+    return _reduce_scatter(part, group) if sequence_parallel else _all_reduce(part, group)
+
+
+class _ReduceFP32(torch.autograd.Function):
+    """The TP reduction of ``_RowParallelFP32(group=None)``'s FP32 partial sums, as ``_RowParallelFP32`` does it:
+    reduce-scattered along dim 0 under sequence parallelism, else all-reduced, in FP32, rounded once to ``dtype``.
+    Backward: the all-gather of the ``dtype`` gradient under sequence parallelism (identity otherwise), returned as
+    FP32 for the partial (exact)."""
+
+    @staticmethod
+    def forward(ctx, part, group, sequence_parallel, dtype):
+        assert part.dtype == torch.float32, part.dtype
+        ctx.group, ctx.sequence_parallel = group, sequence_parallel
+        return _reduce_fp32(part, group, sequence_parallel).to(dtype)
+
+    @staticmethod
+    def backward(ctx, dy):
+        if ctx.sequence_parallel:
+            dy = _all_gather(dy, ctx.group)
+        return dy.float(), None, None, None
+
+
+def _row_parallel_fp32_forward(module, reduce=True):
+    """``forward`` of a megatron-core TE row-parallel linear at TP > 1: ``_RowParallelFP32`` with fake quant on (the
+    input already quantized by its pre-hook, the decoded weight from ``_get_weight_tensors``), TE's otherwise.
+    ``reduce`` False: the linear of megatron-core's overlapped shared expert (``moe_shared_expert_overlap``: no TE
+    parallel mode, the TP reduction in ``post_forward_comm``, ``_overlapped_post_forward_comm``); it returns the FP32
+    partial product."""
     from megatron.core.extensions.transformer_engine import _resolve_is_first_microbatch
 
     te_forward = module.forward
-    assert module.parallel_mode == "row" and module.tp_size > 1, (module.parallel_mode, module.tp_size)
+    mode = "row" if reduce else None
+    assert module.parallel_mode == mode and module.tp_size > 1, (module.parallel_mode, module.tp_size)
     assert not module.use_bias and not getattr(module, "ub_overlap_rs_fprop", False), "FP32 TP reduce: no bias / UB"
     assert getattr(module, "symmetric_ar_type", None) is None, "FP32 TP reduce replaces TE's all-reduce"
 
@@ -704,11 +737,40 @@ def _row_parallel_fp32_forward(module):
         first = _resolve_is_first_microbatch(module)
         (weight,) = module._get_weight_tensors()
         out = _RowParallelFP32.apply(x, weight, module.tp_group, module.sequence_parallel,
-                                     module.fuse_wgrad_accumulation, first is True)
+                                     module.fuse_wgrad_accumulation, first is True, reduce)
+        if not reduce:
+            module._dsv41_fq_out_dtype = x.dtype
         module.is_first_microbatch = False
         return out if module.te_return_bias else (out, None)
 
     return forward
+
+
+def _overlapped_post_forward_comm(shared):
+    """``post_forward_comm`` of megatron-core's ``SharedExpertMLP`` under ``moe_shared_expert_overlap`` with fake
+    quant on: FC2's FP32 partial sums reduced in FP32 and rounded once (``_ReduceFP32``) where megatron-core
+    reduce-scatters (sequence parallel) or all-reduces FC2's BF16 output; the same stream, state machine and backward
+    ordering. Megatron-core's otherwise."""
+    from megatron.core.transformer.moe import shared_experts
+
+    assert isinstance(shared, shared_experts.SharedExpertMLP), type(shared)
+    assert shared.config.moe_shared_expert_overlap and shared.linear_fc2.parallel_mode is None
+    original = shared.post_forward_comm
+
+    @shared_experts.overlap_state_check(
+        shared_experts.SharedExpertState.FC2_FORWARD_DONE, shared_experts.SharedExpertState.POST_FORWARD_COMM_DONE
+    )
+    def fp32(self):
+        with torch.cuda.stream(self.stream):
+            self.cached_output = _ReduceFP32.apply(self.cached_fc2_output, self.tp_group,
+                                                   self.config.sequence_parallel, self.linear_fc2._dsv41_fq_out_dtype)
+            self.cached_fc2_output = None
+            shared_experts.set_tensor_grad_fn_sequence_sr(self.cached_output, torch.iinfo(torch.int).max)
+
+    def post_forward_comm():
+        return fp32(shared) if ENABLED else original()
+
+    return post_forward_comm
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -998,8 +1060,14 @@ def install(model) -> None:
         module.register_forward_pre_hook(_input_pre_hook(rule, wgrad_on_input=hf_suffix != "attn.wo_b.weight"))
         module.register_forward_hook(_input_post_hook)
         if hf_suffix in _ROW_PARALLEL and module.tp_size > 1:
-            module.forward = _row_parallel_fp32_forward(module)
-            count("fp32_tp_reduce")
+            if module.parallel_mode is None:  # megatron-core's overlapped shared expert: FC2 reduced afterwards
+                shared = model.get_submodule(name.rsplit(".", 1)[0])
+                module.forward = _row_parallel_fp32_forward(module, reduce=False)
+                shared.post_forward_comm = _overlapped_post_forward_comm(shared)
+                count("fp32_tp_reduce_overlapped")
+            else:
+                module.forward = _row_parallel_fp32_forward(module)
+                count("fp32_tp_reduce")
         count(hf_suffix)
     assert counts.get("wo_a"), "no DeepSeek-V4.1 attention found to fake-quantize"
     model._dsv41_fake_quant = True
