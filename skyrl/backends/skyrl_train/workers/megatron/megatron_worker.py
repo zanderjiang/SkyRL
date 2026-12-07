@@ -89,6 +89,9 @@ from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_hybrid_indexer import
 from skyrl.backends.skyrl_train.patches.megatron.patch_dsa_index_share import (
     patch_dsa_index_share,
 )
+from skyrl.backends.skyrl_train.patches.megatron.patch_grad_accum_fusion import (
+    apply_grad_accum_fusion_patch,
+)
 from skyrl.backends.skyrl_train.patches.megatron.patch_packed_per_expert_sharded_state_dict import (
     apply_packed_per_expert_sharded_state_dict_patch,
 )
@@ -193,6 +196,8 @@ apply_clip_grads_mixed_dtype_patch()
 # DDP buffers built from host-staged parameters: no second device copy of a buffer's parameters while
 # param_data / grad_data are allocated (DeepSeek-V4.1 at 3x8 TP4/EP24 OOMs at trainer init without it).
 apply_ddp_host_staged_params_patch()
+# gradient_accumulation_fusion for megatron-core's own linears (the output layer) without apex.
+apply_grad_accum_fusion_patch()
 
 
 # Selective-recompute modules an attention variant cannot take.
