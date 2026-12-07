@@ -11,6 +11,11 @@ Parity reference: ``Block.forward`` / ``Transformer.forward`` in the checkpoint'
 - ``SKYRL_DSV41_FAKE_QUANT=vllm_sm100``: the forward runs on the rollout engine's quantized values (``fake_quant``).
 - Packed (THD) microbatches: the Engram n-grams restart at each document (``attention.PackedDocs``). mHC, the norms
   and the MoE are per token and need nothing.
+- ``mlp_chunks_for_training`` = n > 1: each MoE call runs as exactly n chunks on every rank (``Tensor.tensor_split``
+  through ``mcore_ext.chunked_mlp``) instead of megatron-core's ``Tensor.chunk(n)``, which makes fewer pieces on a rank
+  whose rows n does not divide. Each MoE chunk runs the expert-parallel collectives, and on the packed path every DP
+  replica's stream has its own length while the EP group spans the replicas, so per-rank piece counts would hang the
+  group. Where n divides the rows the pieces are megatron-core's; the split is the IsoExec trainer's.
 
 Per-forward state (``attention.forward_state()``: the attention's ``CSA2State``, the pending ``pre``, engram hash
 ids) is reset when ``HybridModel.forward`` starts.
@@ -133,6 +138,57 @@ def apply_deepseek_v41_patches() -> bool:
             self.hc_head_scale = None
 
     hybrid_block.HybridStack.__init__ = init_stack
+
+    # --- mlp_chunks_for_training: exactly n MoE calls on every rank ---
+    from megatron.core.transformer import transformer_layer
+    from megatron.core.transformer.identity_op import IdentityOp
+
+    from skyrl.backends.skyrl_train.patches.megatron.mcore_ext.mhc_transformer_layer import (
+        chunked_mlp,
+    )
+
+    run_mlp = transformer_layer.TransformerLayer._run_mlp
+
+    @functools.wraps(run_mlp)
+    def run_mlp_exact_chunks(
+        self,
+        pre_mlp_layernorm_output,
+        residual,
+        padding_mask,
+        inference_context,
+        input_ids=None,
+        packed_seq_params=None,
+    ):
+        n = self.config.mlp_chunks_for_training
+        # megatron-core's should_chunk_mlp_for_training; MLP recompute (dense layers only) keeps its own path
+        if not (
+            is_v41(self.config)
+            and n > 1
+            and inference_context is None
+            and self.training
+            and not isinstance(self.mlp, IdentityOp)
+            and not self.recompute_mlp
+        ):
+            return run_mlp(
+                self,
+                pre_mlp_layernorm_output,
+                residual,
+                padding_mask,
+                inference_context,
+                input_ids=input_ids,
+                packed_seq_params=packed_seq_params,
+            )
+        moe = self.is_moe_layer
+        return chunked_mlp(
+            self.mlp,
+            pre_mlp_layernorm_output,
+            padding_mask,
+            n,
+            input_ids=input_ids if moe else None,
+            packed_seq_params=packed_seq_params if moe else None,
+        )
+
+    transformer_layer.TransformerLayer._run_mlp = run_mlp_exact_chunks
 
     # --- engram before the attention of engram layers ---
     layer_cls = hybrid_hyper_connection.HyperConnectionHybridLayer

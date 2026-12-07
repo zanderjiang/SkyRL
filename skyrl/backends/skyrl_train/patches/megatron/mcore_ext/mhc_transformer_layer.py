@@ -215,6 +215,7 @@ def chunked_mlp(
     padding_mask: Optional[Tensor],
     num_chunks: int,
     input_ids: Optional[Tensor] = None,
+    packed_seq_params=None,
 ):
     """Run ``mlp`` over ``num_chunks`` sequence chunks of ``hidden_states`` ([s, b, h]).
 
@@ -224,9 +225,11 @@ def chunked_mlp(
     dispatch / expert / combine buffers on ranks whose experts receive far more than their share
     under real routing.
     """
+    # ``packed_seq_params`` (MoE layers, as ``TransformerLayer._run_mlp`` passes it) goes to every chunk unchanged.
+    extra = {"packed_seq_params": packed_seq_params} if packed_seq_params is not None else {}
     if num_chunks <= 1:
         kwargs = {"input_ids": input_ids} if input_ids is not None else {}
-        return mlp(hidden_states, padding_mask=padding_mask, **kwargs)
+        return mlp(hidden_states, padding_mask=padding_mask, **kwargs, **extra)
     # Every rank must make the same number of MoE calls: each one runs expert-parallel
     # collectives, and a rank that made fewer (a short micro-batch, e.g. the one-token padding
     # micro-batches that even out micro-batch counts across DP ranks) deadlocks the group. So
@@ -257,7 +260,7 @@ def chunked_mlp(
     replay = _ChunkedRouterReplay(mlp, [c.shape[0] * batch for c in chunks], pad * batch)
     outputs = []
     for i, (chunk, mask, ids) in enumerate(zip(chunks, masks, id_chunks)):
-        outputs.append(replay.call(i, chunk, mask, {"input_ids": ids} if ids is not None else {}))
+        outputs.append(replay.call(i, chunk, mask, {**({"input_ids": ids} if ids is not None else {}), **extra}))
         replay.after_chunk()
     replay.finish()
     return torch.cat([out for out, _ in outputs], dim=0)[:seq], outputs[0][1]
