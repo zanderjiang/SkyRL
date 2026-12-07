@@ -1,7 +1,7 @@
 import math
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
-from functools import partial
+from functools import cached_property, partial
 from typing import Any, Callable, Dict, List, Optional
 
 import megatron.core.parallel_state as mpu
@@ -181,6 +181,7 @@ def _build_replay_metadata_layout(
     fp8_enabled: bool,
     fp8_recipe: Optional[str],
     seq_align: int = 1,
+    min_total_tokens: int = 0,
 ) -> Optional[TokenMetadataLayout]:
     """Build the token layout needed by router or sample-support replay."""
     if rollout_expert_indices is None and sample_support is None:
@@ -192,6 +193,7 @@ def _build_replay_metadata_layout(
         fp8_enabled=fp8_enabled,
         fp8_recipe=fp8_recipe,
         seq_align=seq_align,
+        min_total_tokens=min_total_tokens,
     )
 
 
@@ -381,6 +383,20 @@ class MegatronModelWrapper:
 
     def __call__(self, *args, **kwargs):
         return self.forward(*args, **kwargs)
+
+    @cached_property
+    def _packed_min_tokens(self) -> int:
+        """The shortest packed stream the model takes (``preprocess_packed_seqs(min_total_tokens=...)``).
+
+        megatron-core's fused mHC backward tiles the rows of its scalar gradients by min(128, rows), and cuTile
+        rejects a tile that is not a power of two. A packed stream has any length, so a short one gets trailing
+        padding up to 128 rows per rank (the stream is split over CP, and over TP under sequence parallelism).
+        """
+        config = get_model_config(self.actor_module[0])
+        if not getattr(config, "enable_mhc_connections", False):
+            return 0
+        sp_size = mpu.get_tensor_model_parallel_world_size() if getattr(config, "sequence_parallel", False) else 1
+        return 128 * sp_size * mpu.get_context_parallel_world_size()
 
     def _assert_vlm_supported(self):
         """Guard the VLM parallelism constraints.
@@ -580,6 +596,7 @@ class MegatronModelWrapper:
                     # image features, then applies the CP split itself (see preprocess_packed_seqs).
                     # Other models get SkyRL's per-rank split, which GPTModel requires.
                     shard_for_cp=not self.model_owns_vlm_packing,
+                    min_total_tokens=self._packed_min_tokens,
                 )
                 batch["packed_seq_params"] = packed_seq_params
                 batch["packed_targets"] = _pack_sequence_values(
@@ -611,6 +628,7 @@ class MegatronModelWrapper:
                 fp8_enabled=fp8_enabled,
                 fp8_recipe=fp8_recipe,
                 seq_align=self._seq_align,
+                min_total_tokens=self._packed_min_tokens,
             )
 
             model_replay_kwargs = {}
@@ -1278,6 +1296,7 @@ class MegatronModelWrapper:
                     # image features, then applies the CP split itself (see preprocess_packed_seqs).
                     # Other models get SkyRL's per-rank split, which GPTModel requires.
                     shard_for_cp=not self.model_owns_vlm_packing,
+                    min_total_tokens=self._packed_min_tokens,
                 )
                 batch["packed_seq_params"] = packed_seq_params
                 batch["packed_targets"] = _pack_sequence_values(
@@ -1293,6 +1312,7 @@ class MegatronModelWrapper:
                         position_ids,
                         attention_mask,
                         pre_process=mpu.is_pipeline_first_stage(ignore_virtual=True),
+                        min_total_tokens=self._packed_min_tokens,
                     )[0]
                 else:
                     new_position_ids = None
@@ -1322,6 +1342,7 @@ class MegatronModelWrapper:
                 fp8_enabled=fp8_enabled,
                 fp8_recipe=fp8_recipe,
                 seq_align=self._seq_align,
+                min_total_tokens=self._packed_min_tokens,
             )
 
             model_replay_kwargs = {}
