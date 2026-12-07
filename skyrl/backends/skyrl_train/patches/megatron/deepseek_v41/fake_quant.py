@@ -26,9 +26,11 @@ across), floored at 2^-22. They are only applied to BF16 values, which is assert
 Weights: every FP8 / MXFP4 weight of the release (``wq_a``, ``wkv``, ``wq_b``, ``wo_a``, ``wo_b``, the indexer's
 ``wq_b``, shared and routed experts, Engram ``wkv``) is replaced in the forward by the decode of what the weight sync
 exports from the current BF16 master (``bridge.requantize_like_release``: the export quantizer itself). At step 0
-the masters are exact decodes and both formats re-quantize them to the same values. A weight is decoded once per
-weight version and reused by every forward until the masters change or move (``weights_changed``, called by the
-Megatron strategy at each optimizer step, checkpoint load and offload / backload).
+the masters are exact decodes and both formats re-quantize them to the same values. A dense weight is decoded once
+per weight version and reused by every forward until the masters change or move (``weights_changed``, called by the
+Megatron strategy at each optimizer step, checkpoint load and offload / backload). The routed experts are decoded in
+every forward by a compiled program, one MoE layer at a time, and decoded again for the layer's backward
+(``_ExpertDecode``): kept for the step, or until the backward, their decodes would not fit beside the masters.
 
 The engine's other rounding points (rows 2-5, 13-16, 22, 27-33): where the native trainer rounds a value to BF16
 that the engine keeps in FP32, the forward takes the engine's value, straight-through to the native one:
@@ -329,49 +331,127 @@ def decoded_weight(weight: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
     return out
 
 
-class _WeightCache:
-    """Decoded weights of one weight version.
+class _ExpertDecode:
+    """One grouped linear's ``[E, N, K]`` decode (its local experts' weights) for one model forward.
 
-    A weight is decoded at its first forward after the weights change and reused by every later forward, MLP chunk
-    and recompute until ``invalidate`` (``weights_changed``: each optimizer step, checkpoint load and offload /
-    backload). An entry also records the weight's storage (pointer, shape, dtype), so a weight whose storage was
-    replaced is decoded afresh. Within one model forward a module's decoded weights (and their straight-through
-    nodes) are built once and shared by its MLP chunks; a recompute in the backward builds its own."""
+    The routed experts are most of a rank's decoded bytes (42 of 46 GiB per GPU at 3 x 8 TP4 / EP24), so their decodes
+    are not kept for the step, and no more than one MoE layer's hold memory at a time (``_WeightCache.decode_group``):
+    a layer's decode is made at its first use in a forward and shared by its MLP chunks; its storage is released when
+    another layer's experts are decoded, and refilled with the same values when the backward reaches the layer
+    (``_refill_hook``). TE saved views of ``value`` for its dgrad (and, under gradient-accumulation fusion, closes over
+    them); the views keep their identity, storage and version, so they read the refill."""
+
+    def __init__(self, module, key, owner, weights, hf_param):
+        self.module = weakref.ref(module)
+        self.key = key  # (generation, forward, the weights' storages)
+        self.owner = owner  # (layer, generation, forward): the decodes live together
+        self.weights = weights
+        self.hf_param = hf_param
+        self.value = _decode_experts(weights, hf_param)
+        self.nbytes = self.value.untyped_storage().nbytes()
+
+    @property
+    def live(self) -> bool:
+        return self.value.untyped_storage().nbytes() > 0
+
+    def release(self):
+        self.value.untyped_storage().resize_(0)
+
+    def refill(self):
+        decoded = _decode_experts(self.weights, self.hf_param)
+        storage = self.value.untyped_storage()
+        storage.resize_(self.nbytes)
+        # Written through an alias: an in-place write to ``value`` would bump the version its saved views carry.
+        alias = decoded.new_empty(0).set_(storage, self.value.storage_offset(), self.value.shape, self.value.stride())
+        alias.copy_(decoded)
+
+
+class _WeightCache:
+    """Decoded weights.
+
+    Dense weights (attention, shared experts, Engram, indexer): decoded at the first forward after the weights change
+    and reused by every later forward, MLP chunk and recompute until ``invalidate`` (``weights_changed``: each
+    optimizer step, checkpoint load and offload / backload). An entry also records the weight's storage (pointer,
+    shape, dtype), so a weight whose storage was replaced is decoded afresh. The routed experts: decoded in every
+    forward, one MoE layer at a time (``_ExpertDecode``). Within one model forward a module's decoded weights (and
+    their straight-through nodes) are built once and shared by its MLP chunks; a recompute in the backward builds its
+    own."""
 
     def __init__(self):
         self.generation = 0
         self.forward = 0  # model forwards started (``run_forward``)
-        self.values = {}  # id(owner) -> (weakref(owner), stamp, decode); owner: a weight, or a grouped module
+        self.values = {}  # id(weight) -> (weakref(weight), stamp, decode)
         self.modules = {}  # id(module) -> (weakref(module), key, tensors handed to the module)
+        self.experts = {}  # id(grouped module) -> its _ExpertDecode in the latest forward
+        self.live = []  # the _ExpertDecodes holding memory: one MoE layer's in one forward
+        self.callback_task = None  # the backward that releases them when it ends
 
     def invalidate(self):
         self.generation += 1
         self.values.clear()
         self.modules.clear()
-
-    def _lookup(self, owner, stamp, compute):
-        hit = self.values.get(id(owner))
-        if hit is None or hit[0]() is not owner or hit[1] != stamp:
-            self.values.pop(id(owner), None)  # free the stale decode before making the new one
-            with torch.no_grad():
-                hit = (weakref.ref(owner), stamp, compute())
-            self.values[id(owner)] = hit
-        return hit[2]
+        self.release_experts()
+        self.experts.clear()
 
     def decode(self, weight: torch.Tensor, compute) -> torch.Tensor:
         stamp = (self.generation, _storage_stamp(weight))
-        return self._lookup(weight, stamp, compute)
+        hit = self.values.get(id(weight))
+        if hit is None or hit[0]() is not weight or hit[1] != stamp:
+            self.values.pop(id(weight), None)  # free the stale decode before making the new one
+            with torch.no_grad():
+                hit = (weakref.ref(weight), stamp, compute())
+            self.values[id(weight)] = hit
+        return hit[2]
 
     def decode_group(self, module, weights, hf_param) -> torch.Tensor:
-        """A grouped linear's weights (one per local expert) decoded into one ``[E, N, K]`` tensor."""
-        stamp = (self.generation, tuple(_storage_stamp(w) for w in weights))
-        return self._lookup(module, stamp, lambda: torch.stack([_release_weight_like(w, hf_param) for w in weights]))
+        """A grouped linear's weights (one per local expert) decoded into one ``[E, N, K]`` tensor, once per forward;
+        the other MoE layers' decodes are released first."""
+        key = (self.generation, self.forward, tuple(_storage_stamp(w) for w in weights))
+        hit = self.experts.get(id(module))
+        if hit is None or hit.module() is not module or hit.key != key:
+            owner = (hf_param.split(".")[1], self.generation, self.forward)
+            self._release_others(owner)
+            hit = _ExpertDecode(module, key, owner, weights, hf_param)
+            self.experts[id(module)] = hit
+            self.live.append(hit)
+        else:
+            self.refill([hit])
+        return hit.value
+
+    def refill(self, decodes):
+        """Make ``decodes`` (one layer's, one forward's) the live ones: release the others, refill these."""
+        self._release_others(decodes[0].owner)
+        for d in decodes:
+            if not d.live:
+                d.refill()
+                self.live.append(d)
+
+    def release_experts(self):
+        self._release_others(None)
+
+    def release_after_backward(self):
+        """Release the last refilled layer when the running backward ends."""
+        task = torch._C._current_graph_task_id()
+        if task != -1 and task != self.callback_task:
+            self.callback_task = task
+            torch.autograd.Variable._execution_engine.queue_callback(self.release_experts)
+
+    def _release_others(self, owner):
+        keep = []
+        for d in self.live:
+            if d.owner == owner:
+                keep.append(d)
+            else:
+                d.release()
+        self.live = keep
 
     def module_weights(self, module, weights, hf_param):
         grad = torch.is_grad_enabled()
         key = (self.generation, self.forward, grad, torch._C._current_graph_task_id())
         hit = self.modules.get(id(module))
         if hit is not None and hit[0]() is module and hit[1] == key and len(hit[2]) == len(weights):
+            if len(weights) > 1:  # the layer's decode, live again (released if another layer was decoded since)
+                self.decode_group(module, weights, hf_param)
             return hit[2]
         if len(weights) > 1:
             values = list(self.decode_group(module, weights, hf_param).unbind(0))
@@ -388,6 +468,61 @@ def _storage_stamp(weight):
 
 def _release_weight_like(weight, hf_param):
     return release_weight(weight.reshape(-1, weight.size(-1)), hf_param).view_as(weight)
+
+
+# (decoded name, experts, expert shape, dtype, device) -> the compiled decode of a grouped linear's experts
+_EXPERT_DECODERS = {}
+COMPILE_SECONDS = 0.0  # the expert decoders' one-time compile (in the first forward with fake quantization)
+EAGER_FALLBACKS = 0  # decodes run eagerly because a compiled program's guards failed (never recompiled mid-step)
+
+
+def _decode_experts(weights, hf_param) -> torch.Tensor:
+    """``[E, N, K]``: ``_release_weight_like`` of each local expert's weight. On the GPU one compiled program per
+    shape, built at its first use and never recompiled: the eager decode's chain of FP32 and int64 temporaries is 5-6x
+    slower at the 3 x 8 shape, and the program's values equal it bit for bit (the export's blocks are 1 x 32 along a
+    row, so the experts are decoded as one 2-D weight). Should a later call fail the program's guards (global state
+    such as TF32 or the thread count changed since the compile), that call decodes eagerly: same values, no compile."""
+    global EAGER_FALLBACKS
+    with torch.no_grad(), torch.autocast("cuda", enabled=False):
+        if not weights[0].is_cuda or not all(w.is_contiguous() for w in weights):
+            return torch.stack([_release_weight_like(w, hf_param) for w in weights])
+        name = "layers.0." + hf_param.split(".", 2)[2]  # the layer enters only the export's error messages
+        key = (name, len(weights), tuple(weights[0].shape), weights[0].dtype, weights[0].device)
+        decoder = _EXPERT_DECODERS.get(key)
+        if decoder is None:
+            decoder = _EXPERT_DECODERS[key] = _compile_expert_decoder(key, weights)
+        try:
+            with torch.compiler.set_stance("fail_on_recompile"):
+                return decoder(*weights)
+        except RuntimeError as exc:
+            if "recompil" not in str(exc).lower():
+                raise
+            if not EAGER_FALLBACKS:
+                logger.warning(f"DeepSeek-V4.1 fake quant: the compiled expert decode's guards failed; decoding "
+                               f"eagerly (same values) instead of recompiling: {str(exc)[:300]}")
+            EAGER_FALLBACKS += 1
+            return torch.stack([_release_weight_like(w, hf_param) for w in weights])
+
+
+def _compile_expert_decoder(key, weights):
+    import time
+
+    global COMPILE_SECONDS
+    name = key[0]
+
+    def decode(*ws):
+        e, (n, k) = len(ws), ws[0].shape
+        return release_weight(torch.cat([w.reshape(-1, k) for w in ws]), name).view(e, n, k)
+
+    decoder = torch.compile(decode, dynamic=False, fullgraph=True)
+    start = time.perf_counter()
+    with torch.no_grad(), torch.autocast("cuda", enabled=False):
+        decoder(*weights)
+    torch.cuda.synchronize()
+    seconds = time.perf_counter() - start
+    COMPILE_SECONDS += seconds
+    logger.info(f"DeepSeek-V4.1 fake quant: compiled the expert decode for {key[:3]} in {seconds:.1f} s")
+    return decoder
 
 
 _CACHE = _WeightCache()
@@ -409,6 +544,16 @@ def _fake_quant_weights(module, original, hf_param):
 def _decoded_group(module) -> torch.Tensor:
     """``[E, N, K]``: the decode of a grouped linear's weights (the values its forward multiplies), no autograd."""
     return _CACHE.decode_group(module, module._dsv41_fq_weights(), module._dsv41_fq_hf_param)
+
+
+def _refill_hook(decodes):
+    """On the gradient of a MoE layer's expert output: refill the layer's decodes before its backward reads them."""
+
+    def hook(grad):
+        _CACHE.refill(decodes)
+        _CACHE.release_after_backward()
+
+    return hook
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -955,6 +1100,9 @@ def _routed_experts_forward(experts):
         finally:
             experts.linear_fc2.__dict__.pop("_dsv41_fq_input", None)
         assert bias is None and output.size(0) == permuted_probs.size(0)
+        if output.requires_grad:  # the backward reads the decodes, released by the next layer's forward
+            decodes = [_CACHE.experts[id(linear)] for linear in (experts.linear_fc1, experts.linear_fc2)]
+            output.register_hook(_refill_hook(decodes))
         return output, bias
 
     return wrapped
@@ -1075,8 +1223,13 @@ def install(model) -> None:
 
 
 def run_forward(model, forward):
-    """Run ``forward()`` (one ``HybridModel.forward``) with fake quantization: install once; the weights decoded for
-    the current weight version are reused (``weights_changed`` drops them)."""
+    """Run ``forward()`` (one ``HybridModel.forward``) with fake quantization: install once; the dense weights decoded
+    for the current weight version are reused (``weights_changed`` drops them), the routed experts decoded afresh.
+    After a forward without autograd the last MoE layer's decodes are released (no backward will read them)."""
     install(model)
     _CACHE.forward += 1
-    return forward()
+    try:
+        return forward()
+    finally:
+        if not torch.is_grad_enabled():
+            _CACHE.release_experts()

@@ -7,6 +7,7 @@ epilogue, FlashMLA's output cast), with E4M3 / E2M1 rounding by nearest-value se
 """
 
 import contextlib
+import functools
 
 import numpy as np
 import pytest
@@ -649,6 +650,238 @@ def test_rope_tables_are_fp32_only_when_enabled(monkeypatch):
     rope.get_cached_cos_sin(8, 2)
     bf16, f32 = torch.bfloat16, torch.float32
     assert calls == [(0, bf16, True), (0, bf16, False), (0, f32, True), (0, f32, True), (2, f32, False)]
+
+
+class _GroupedFused(torch.autograd.Function):
+    """TE's ``_GroupedLinear`` (BF16, fused wgrad accumulation): saves the handed weights for its dgrad and closes over
+    them for their ``main_grad``; accumulates each expert's wgrad there and marks the handed weight."""
+
+    @staticmethod
+    def forward(ctx, x, counts, *weights):
+        ctx.save_for_backward(x, *weights)
+        ctx.counts = counts
+        ctx.main_grads = [lambda w=w: w.main_grad for w in weights]
+        ctx.refs = [__import__("weakref").ref(w) for w in weights]
+        return torch.cat([r @ w.t() for r, w in zip(x.split(counts), weights)])
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, *weights = ctx.saved_tensors
+        for r, d, main_grad, ref in zip(x.split(ctx.counts), dy.split(ctx.counts), ctx.main_grads, ctx.refs):
+            main_grad().add_(d.float().t() @ r.float())
+            ref().grad_added_to_main_grad = True
+        dx = torch.cat([d @ w for d, w in zip(dy.split(ctx.counts), weights)])
+        return (dx, None, *[torch.full_like(w, float("nan")) for w in weights])
+
+
+def _moe_layer(layer, seed):
+    """One MoE layer's routed experts (2 local, H = 64, I = 32) as ``install`` patches them, with masters carrying
+    ``main_grad`` and the experts' forward running ``_GroupedFused`` on the handed weights, three MLP chunks a call."""
+    from types import SimpleNamespace
+
+    gen = torch.Generator().manual_seed(seed)
+    experts = torch.nn.Module()
+    experts.config = SimpleNamespace(gated_linear_unit=True, activation_func=torch.nn.functional.silu,
+                                     moe_mlp_glu_interleave_size=None, activation_func_clamp_value=7.0)
+    for name, shape, suffix in (("linear_fc1", (64, 64), "w1"), ("linear_fc2", (64, 32), "w2")):
+        linear = torch.nn.Module()
+        masters = [torch.nn.Parameter((torch.randn(*shape, generator=gen) * 0.2).bfloat16()) for _ in range(2)]
+        for m in masters:
+            m.main_grad = torch.zeros(shape)
+            m.grad_added_to_main_grad = False
+        linear.masters = masters
+        linear._dsv41_fq_weights = lambda masters=masters: list(masters)
+        linear._dsv41_fq_hf_param = f"layers.{layer}.ffn.experts.*.{suffix}.weight"
+        linear._get_weight_tensors = functools.partial(
+            fq._fake_quant_weights, linear, linear._dsv41_fq_weights, linear._dsv41_fq_hf_param
+        )
+        setattr(experts, name, linear)
+
+    def forward(hidden, tokens_per_expert, probs):
+        h = _GroupedFused.apply(hidden, tokens_per_expert, *experts.linear_fc1._get_weight_tensors())
+        h = torch.nn.functional.silu(h[:, :32]) * h[:, 32:]
+        return _GroupedFused.apply(h, tokens_per_expert, *experts.linear_fc2._get_weight_tensors()), None
+
+    experts.forward = forward
+    experts.forward = fq._routed_experts_forward(experts)
+    return experts
+
+
+def _run_moe_layers(layers, x, counts=(3, 4)):
+    out = x
+    for experts in layers:
+        out = out + torch.cat([experts(c, list(counts), torch.ones(7))[0] for c in out.split(7)])  # three chunks
+    return out
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_routed_expert_decodes_live_one_layer_at_a_time(enabled, monkeypatch, released):
+    """The routed experts' decodes: one per grouped linear and forward (shared by the MLP chunks), released when the
+    next layer decodes, refilled with the same values before the layer's backward reads them (TE's saved weights and
+    its fused-wgrad closure), all released when the backward ends. Released or not, every gradient is bitwise."""
+    decodes = []
+
+    def decode(w, hf_param):
+        decodes.append(hf_param)
+        return (w.detach().float() * 1.5).bfloat16()
+
+    monkeypatch.setattr(fq, "_release_weight_like", decode)
+    if not released:
+        monkeypatch.setattr(fq._ExpertDecode, "release", lambda self: None)
+    torch.manual_seed(2)
+    layers = [_moe_layer(0, 1), _moe_layer(1, 2)]
+    x = torch.randn(21, 64).bfloat16().requires_grad_()
+    fq.weights_changed()
+    fq._CACHE.forward += 1
+    out = _run_moe_layers(layers, x)
+    first, second = ([fq._CACHE.experts[id(getattr(e, n))] for n in ("linear_fc1", "linear_fc2")] for e in layers)
+    assert len(decodes) == 8  # 2 layers x 2 linears x 2 experts: once per forward, not per chunk
+    assert all(d.live for d in second) and all(d.live != released for d in first)
+    out.float().square().sum().backward()
+    assert len(decodes) == (12 if released else 8)  # the first layer decoded again for its backward
+    assert not fq._CACHE.live and all(d.live != released for d in first + second)
+    grads = [x.grad] + [m.main_grad for e in layers for n in ("linear_fc1", "linear_fc2") for m in getattr(e, n).masters]
+    masters = [m for e in layers for n in ("linear_fc1", "linear_fc2") for m in getattr(e, n).masters]
+    assert all(m.grad_added_to_main_grad for m in masters)
+
+    # the reference: the decoded values as plain tensors, nothing released
+    ref_x = x.detach().clone().requires_grad_()
+    out_ref = ref_x
+    for experts in layers:
+        w1 = [decode(m, "") for m in experts.linear_fc1.masters]
+        w2 = [decode(m, "") for m in experts.linear_fc2.masters]
+        for m in w1 + w2:
+            m.main_grad = torch.zeros(m.shape)
+            m.requires_grad_()
+        outs = []
+        for c in out_ref.split(7):
+            h = _GroupedFused.apply(c, [3, 4], *w1)
+            h = torch.nn.functional.silu(h[:, :32]) * h[:, 32:]
+            outs.append(_GroupedFused.apply(h, [3, 4], *w2))
+        out_ref = out_ref + torch.cat(outs)
+        experts._ref = w1 + w2
+    out_ref.float().square().sum().backward()
+    assert torch.equal(out.detach(), out_ref.detach())
+    ref_grads = [ref_x.grad] + [w.main_grad for e in layers for w in e._ref]
+    assert all(torch.equal(a, b) for a, b in zip(grads, ref_grads))
+    fq.weights_changed()
+
+
+def test_routed_expert_decodes_are_released_after_a_forward_without_autograd(enabled, monkeypatch):
+    monkeypatch.setattr(fq, "_release_weight_like", lambda w, hf_param: w.detach() * 2)
+    monkeypatch.setattr(fq, "install", lambda model: None)
+    layers = [_moe_layer(0, 1), _moe_layer(1, 2)]
+    fq.weights_changed()
+    with torch.no_grad():
+        fq.run_forward(None, lambda: _run_moe_layers(layers, torch.randn(21, 64).bfloat16()))
+    assert not fq._CACHE.live and not any(d.live for d in fq._CACHE.experts.values())
+    fq._CACHE.forward += 1  # a forward with autograd keeps the last layer for its backward; weights_changed drops it
+    _run_moe_layers(layers, torch.randn(21, 64).bfloat16().requires_grad_())
+    assert len(fq._CACHE.live) == 2
+    fq.weights_changed()
+    assert not fq._CACHE.live and not fq._CACHE.experts
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or E8M0 is None, reason="needs a GPU")
+@bridge_needed
+def test_compiled_expert_decode_is_the_eager_decode():
+    """The compiled decode of a grouped linear's experts equals ``_release_weight_like`` of each, bit for bit: random
+    weights, a zero block, powers of two, an amax just above 6 * 2^k, both signs and -0."""
+    gen = torch.Generator(device="cuda").manual_seed(4)
+    for suffix, (rows, cols) in (("w1", (96, 256)), ("w2", (256, 64))):
+        name = f"layers.3.ffn.experts.*.{suffix}.weight"
+        weights = [(torch.randn(rows, cols, device="cuda", generator=gen) * 0.02).bfloat16() for _ in range(4)]
+        w = weights[0]
+        w[0, :32] = 0
+        w[1, :32] = torch.tensor([2.0**-k for k in range(32)])
+        w[2, :32] = 6 * 2.0**-9 * (1 + 2.0**-7)
+        w[3, :32] = -w[3, :32]
+        w[4, :32] = -0.0
+        eager = torch.stack([fq._release_weight_like(x, name) for x in weights])
+        compiled = fq._decode_experts(weights, name)
+        assert torch.equal(compiled.view(torch.int16), eager.view(torch.int16))
+        assert torch.equal(fq._decode_experts(weights, name.replace("layers.3", "layers.5")).view(torch.int16),
+                           eager.view(torch.int16))  # one program for every layer
+    assert fq.COMPILE_SECONDS > 0 and fq.EAGER_FALLBACKS == 0
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    try:  # a guard fails (global state changed since the compile): an eager decode, the same values, no compile
+        torch.backends.cuda.matmul.allow_tf32 = not tf32
+        compiled_before = fq.COMPILE_SECONDS
+        again = fq._decode_experts(weights, name)
+        assert fq.EAGER_FALLBACKS == 1 and fq.COMPILE_SECONDS == compiled_before
+        assert torch.equal(again.view(torch.int16), eager.view(torch.int16))
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+        fq.EAGER_FALLBACKS = 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or E8M0 is None, reason="needs a GPU")
+@bridge_needed
+@pytest.mark.parametrize("fuse_wgrad", [True, False])
+def test_te_grouped_linear_reads_the_refilled_decodes(enabled, monkeypatch, fuse_wgrad):
+    """TE's grouped GEMMs on two MoE layers (three MLP chunks each), the first layer's decodes released by the second
+    and refilled for its backward: output, input gradient and every master gradient bitwise those of decodes that
+    were never released."""
+    te = pytest.importorskip("transformer_engine.pytorch")
+
+    def build():
+        torch.manual_seed(6)
+        layers = []
+        for layer in range(2):
+            experts = torch.nn.Module()
+            for name, (k, n), suffix in (("linear_fc1", (256, 128), "w1"), ("linear_fc2", (64, 256), "w2")):
+                linear = te.GroupedLinear(4, k, n, bias=False, params_dtype=torch.bfloat16, device="cuda",
+                                          fuse_wgrad_accumulation=fuse_wgrad)
+                masters = [getattr(linear, f"weight{i}") for i in range(4)]
+                for m in masters:
+                    m.data.normal_(0, 0.05)
+                    if fuse_wgrad:
+                        m.main_grad = torch.zeros(m.shape, dtype=torch.float32, device="cuda")
+                        m.grad_added_to_main_grad = False
+                original = linear._get_weight_tensors
+                linear._dsv41_fq_weights = original
+                linear._dsv41_fq_hf_param = f"layers.{layer}.ffn.experts.*.{suffix}.weight"
+                linear._get_weight_tensors = functools.partial(fq._fake_quant_weights, linear, original,
+                                                               linear._dsv41_fq_hf_param)
+                setattr(experts, name, linear)
+
+            def forward(hidden, counts, probs, experts=experts):
+                h = experts.linear_fc1(hidden, counts)
+                h = torch.nn.functional.silu(h[:, :64]) * h[:, 64:]
+                return experts.linear_fc2(h, counts), None
+
+            experts.forward = forward
+            experts.forward = fq._routed_experts_forward(experts)
+            layers.append(experts)
+        return layers
+
+    monkeypatch.setattr(fq, "_routed_fc2_input", lambda experts, hidden, counts: None)
+    results = []
+    for released in (True, False):
+        with pytest.MonkeyPatch.context() as mp:
+            if not released:
+                mp.setattr(fq._ExpertDecode, "release", lambda self: None)
+            layers = build()
+            fq.weights_changed()
+            fq._CACHE.forward += 1
+            x = (torch.randn(3 * 40, 256, device="cuda") * 0.5).bfloat16().requires_grad_()
+            out = x
+            for experts in layers:
+                out = out + torch.cat([experts(c, [8, 16, 0, 16], torch.ones(40, device="cuda"))[0]
+                                       for c in out.split(40)])
+            if released:
+                assert not any(fq._CACHE.experts[id(layers[0].linear_fc1)].live for _ in [0])
+            out.float().square().sum().backward()
+            assert not fq._CACHE.live
+            masters = [getattr(getattr(e, n), f"weight{i}") for e in layers for n in ("linear_fc1", "linear_fc2")
+                       for i in range(4)]
+            grads = [m.main_grad if fuse_wgrad else m.grad for m in masters]
+            results.append([out.detach(), x.grad] + grads)
+            fq.weights_changed()
+    assert all(torch.equal(a.view(torch.int16) if a.dtype == torch.bfloat16 else a, b.view(torch.int16)
+                           if b.dtype == torch.bfloat16 else b) for a, b in zip(*results))
+    # every expert with tokens has a gradient (expert 2 of each linear gets none)
+    assert all(torch.isfinite(g).all() and (g.abs().sum() > 0) == (i % 4 != 2) for i, g in enumerate(results[0][2:]))
 
 
 def test_backward_recompute_reuses_the_decodes_with_its_own_nodes(enabled):
