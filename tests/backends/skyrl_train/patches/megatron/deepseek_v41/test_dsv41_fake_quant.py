@@ -917,3 +917,68 @@ def test_index_weight_scale_is_a_power_of_two():
     scale = 128**-0.5 * 32**-0.5
     w = torch.randn(1000).bfloat16().float()
     assert torch.equal((w * scale).bfloat16().float(), w * scale)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Row-parallel linears (wo_b, shared FC2) under tensor parallelism: FP32 partials, FP32 reduction
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _two_rank_row_parallel(monkeypatch, seq, n, k):
+    """Rank 0 of a TP-2, sequence-parallel row-parallel linear; rank 1's partial product and output gradient come
+    from the fake collectives."""
+    torch.manual_seed(11)
+    x = (torch.randn(seq, 1, k) * 4).bfloat16()
+    w = (torch.randn(n, k) * 0.05).bfloat16()
+    half = k // 2
+    x0, x1, w0, w1 = x[..., :half], x[..., half:], w[:, :half].contiguous(), w[:, half:].contiguous()
+    p1 = fq._mm_fp32(x1.reshape(seq, half), w1.t()).view(seq, 1, n)
+    dy1 = torch.randn(seq // 2, 1, n).bfloat16()
+    monkeypatch.setattr(fq, "_reduce_scatter", lambda part, group: (part + p1)[: seq // 2])
+    monkeypatch.setattr(fq, "_all_gather", lambda dy, group: torch.cat([dy, dy1]))
+    return x0, x1, w0, w1, dy1
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_row_parallel_reduces_fp32_partials(monkeypatch, fused):
+    seq, n, k = 16, 64, 128
+    x0, x1, w0, w1, dy1 = _two_rank_row_parallel(monkeypatch, seq, n, k)
+    p0 = fq._mm_fp32(x0.reshape(seq, -1), w0.t()).view(seq, 1, n)
+    p1 = fq._mm_fp32(x1.reshape(seq, -1), w1.t()).view(seq, 1, n)
+    x = x0.clone().requires_grad_()
+    master = w0.clone().requires_grad_()
+    if fused:
+        master.main_grad = torch.zeros(n, k // 2)
+        master.grad_added_to_main_grad = False
+    out = fq._RowParallelFP32.apply(x, master, None, True, fused, False)
+    assert out.dtype == torch.bfloat16 and torch.equal(out, (p0 + p1)[: seq // 2].bfloat16())
+    te_like = (p0.bfloat16() + p1.bfloat16())[: seq // 2]  # TE: BF16 partials, BF16 reduction
+    assert not torch.equal(out, te_like)
+    dy0 = torch.randn_like(out)
+    out.backward(dy0)
+    dy = torch.cat([dy0, dy1]).reshape(seq, n).double()
+    assert torch.allclose(x.grad.double().reshape(seq, -1), dy @ w0.double(), rtol=1e-2, atol=1e-2)
+    want = dy.t() @ x0.double().reshape(seq, -1)
+    if fused:
+        assert master.grad_added_to_main_grad and torch.allclose(master.main_grad.double(), want, rtol=1e-5, atol=1e-4)
+    else:
+        assert torch.allclose(master.grad.double(), want, rtol=1e-2, atol=1e-2)
+
+
+def test_row_parallel_forward_follows_the_switch(monkeypatch):
+    pytest.importorskip("megatron.core.extensions.transformer_engine", reason="needs megatron-core with TE")
+    seq, n, k = 8, 32, 64
+    x0, _, w0, _, _ = _two_rank_row_parallel(monkeypatch, seq, n, k)
+    te_calls = []
+    module = type("RowLinear", (), {})()
+    module.parallel_mode, module.tp_size, module.use_bias, module.te_return_bias = "row", 2, False, False
+    module.tp_group, module.sequence_parallel, module.fuse_wgrad_accumulation = None, True, False
+    module.disable_parameter_transpose_cache, module.is_first_microbatch = True, True
+    module.forward = lambda x: te_calls.append(x) or ("te", None)
+    module._get_weight_tensors = lambda: [w0]
+    forward = fq._row_parallel_fp32_forward(module)
+    monkeypatch.setattr(fq, "ENABLED", False)
+    assert forward(x0) == ("te", None) and len(te_calls) == 1
+    monkeypatch.setattr(fq, "ENABLED", True)
+    out, bias = forward(x0)
+    assert bias is None and out.shape == (seq // 2, 1, n) and len(te_calls) == 1 and not module.is_first_microbatch

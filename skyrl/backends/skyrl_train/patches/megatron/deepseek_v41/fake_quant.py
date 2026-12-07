@@ -43,11 +43,13 @@ that the engine keeps in FP32, the forward takes the engine's value, straight-th
 - the routed experts: FC1 kept in FP32, the clamped SwiGLU in FP32, unweighted (``_routed_fc2_input``); the routing
   weight enters after FC2 in the FP32 finalize, so the experts run with unit probabilities and the dispatcher's
   unpermute merges the FP32 probabilities (``_routed_experts_forward``, ``_combine_with_probs``).
+- under tensor parallelism, ``wo_b`` and the shared expert's FC2 (the row-parallel linears): each rank's partial
+  product in FP32, reduced (reduce-scattered under sequence parallelism) in FP32, rounded once
+  (``_RowParallelFP32``); TE rounds each rank's partial to BF16 and reduces in BF16.
 
-Not reproduced (none is a quantization point): every GEMM's accumulation order, the order of the attention's and
-the finalize's FP32 sums, the math functions' last bits (``rsqrt``, ``exp2``, the approximate reciprocal), the shared
-expert's double-rounded SwiGLU (native rounds the same two points), and, under tensor parallelism, ``wo_b``'s and
-the shared FC2's BF16 partial sums (the engine reduces FP32 partials).
+Not reproduced (none is a quantization point): every GEMM's accumulation order, the order of the attention's, the
+finalize's and the TP reduction's FP32 sums, the math functions' last bits (``rsqrt``, ``exp2``, the approximate
+reciprocal) and the shared expert's double-rounded SwiGLU (native rounds the same two points).
 
 Training is unchanged otherwise: the optimizer, gradient dtypes and recompute see the BF16 masters; only the forward
 values change, and gradients pass straight through every quantizer: dgrad multiplies with the decoded weight, wgrad
@@ -471,11 +473,11 @@ def attention_fp32(out, query, kv, sink, groups, softmax_scale, rows_per_chunk=2
     trainer's output and its gradient path) normalizes it and rounds it to BF16 before the inverse RoPE and the cast.
     Recompute the engine's program (``dualrail_attn_lowbit``, vLLM's mega attention) from the same operands: query
     ``[sq, b, h, d]`` (RoPE applied, BF16), KV ``[skv, b, d]`` (K = V), the index groups ``[b, sq, k]`` (window,
-    compressed; -1 = none) in the engine's slot order (``_slot_order``). Per 64-slot step: ``m_t`` = the step's max score times
-    ``c = scale * log2 e``; the running max moves only when ``m_t`` exceeds it by more than 6 (then ``O`` and ``l`` are
-    rescaled by ``2^(m - m')``); ``P = bf16(2^(S c - m))``; ``l`` sums the FP32 ``P``; ``O += P V`` (BF16 operands,
-    FP32). Keeps the unnormalized ``O`` and ``1 / (l + 2^(sink log2 e - m))`` for ``_inverse_rope`` and the cast. Runs
-    only inside a fake-quant attention forward."""
+    compressed; -1 = none) in the engine's slot order (``_slot_order``). Per 64-slot step: ``m_t`` = the step's max
+    score times ``c = scale * log2 e``; the running max moves only when ``m_t`` exceeds it by more than 6 (then ``O``
+    and ``l`` are rescaled by ``2^(m - m')``); ``P = bf16(2^(S c - m))``; ``l`` sums the FP32 ``P``; ``O += P V``
+    (BF16 operands, FP32). Keeps the unnormalized ``O`` and ``1 / (l + 2^(sink log2 e - m))`` for ``_inverse_rope``
+    and the cast. Runs only inside a fake-quant attention forward."""
     if not (ENABLED and _ATTENTION.get("active")):
         return
     with torch.no_grad():
@@ -568,6 +570,8 @@ _LINEARS = {
     "mlp.experts.linear_fc2": ("ffn.experts.*.w2.weight", "fi", False),
     "engram.linear_wkv": ("engram.wkv.weight", "fi", False),
 }
+# The row-parallel linears: their TP partial sums are reduced in FP32 (``_RowParallelFP32``).
+_ROW_PARALLEL = ("attn.wo_b.weight", "ffn.shared_experts.w2.weight")
 
 
 def _layer_of(name: str):
@@ -619,6 +623,92 @@ def _check_blocks(name, module, gated):
             f"{name}: local weight {tuple(w.shape)} does not start every shard on a {MX_BLOCK}-wide block edge; "
             "fake quantization needs block-aligned tensor / expert parallel shards"
         )
+
+
+# Row-parallel collectives of ``_RowParallelFP32`` (module level, so tests can stand in for the TP group).
+def _reduce_scatter(x: torch.Tensor, group) -> torch.Tensor:
+    world = torch.distributed.get_world_size(group)
+    out = x.new_empty((x.size(0) // world, *x.shape[1:]))
+    torch.distributed.reduce_scatter_tensor(out, x.contiguous(), group=group)
+    return out
+
+
+def _all_reduce(x: torch.Tensor, group) -> torch.Tensor:
+    torch.distributed.all_reduce(x, group=group)
+    return x
+
+
+def _all_gather(x: torch.Tensor, group) -> torch.Tensor:
+    world = torch.distributed.get_world_size(group)
+    out = x.new_empty((x.size(0) * world, *x.shape[1:]))
+    torch.distributed.all_gather_into_tensor(out, x.contiguous(), group=group)
+    return out
+
+
+class _RowParallelFP32(torch.autograd.Function):
+    """A row-parallel linear (``x [S, ..., K / TP]`` by this rank's ``weight [N, K / TP]``) as the engine reduces it:
+    the partial product in FP32, summed over the TP group in FP32 (reduce-scattered along dim 0 under sequence
+    parallelism, else all-reduced), rounded once to ``x``'s dtype. The backward is TE's: all-gather of ``dy`` under
+    sequence parallelism, ``dx = dy W``, ``dW = dy^T x`` accumulated into ``weight.main_grad`` in FP32 under
+    gradient-accumulation fusion (TE's dummy-gradient protocol for megatron-core's DDP), else returned."""
+
+    @staticmethod
+    def forward(ctx, x, weight, group, sequence_parallel, fuse_wgrad, overwrite_main_grad):
+        part = _mm_fp32(x.reshape(-1, x.size(-1)), weight.t()).view(*x.shape[:-1], weight.size(0))
+        out = _reduce_scatter(part, group) if sequence_parallel else _all_reduce(part, group)
+        ctx.save_for_backward(x, weight)  # ``x`` itself: the input hook may swap in the wgrad operand afterwards
+        ctx.weight_ref = weakref.ref(weight)
+        ctx.group, ctx.sequence_parallel = group, sequence_parallel
+        ctx.fuse_wgrad, ctx.overwrite_main_grad = fuse_wgrad, overwrite_main_grad
+        return out.to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, weight = ctx.saved_tensors
+        if ctx.sequence_parallel:
+            dy = _all_gather(dy, ctx.group)
+        dy2, x2 = dy.reshape(-1, dy.size(-1)), x.reshape(-1, x.size(-1))
+        dx = (dy2 @ weight).view_as(x) if ctx.needs_input_grad[0] else None
+        if not ctx.needs_input_grad[1]:
+            return dx, None, None, None, None, None
+        handed = ctx.weight_ref()
+        if ctx.fuse_wgrad and handed is not None and getattr(handed, "main_grad", None) is not None:
+            main_grad = handed.main_grad
+            if ctx.overwrite_main_grad:
+                main_grad.copy_(_mm_fp32(dy2.t(), x2))
+            elif main_grad.is_cuda:
+                torch.ops.aten.addmm.dtype_out(main_grad, dy2.t(), x2, torch.float32, out=main_grad)
+            else:
+                main_grad.add_(_mm_fp32(dy2.t(), x2))
+            if hasattr(handed, "grad_added_to_main_grad"):
+                handed.grad_added_to_main_grad = True
+                make = torch.zeros if getattr(handed, "zero_out_wgrad", False) else torch.empty
+                return dx, make(handed.shape, dtype=handed.dtype, device=handed.device), None, None, None, None
+            return dx, None, None, None, None, None
+        return dx, dy2.t() @ x2, None, None, None, None
+
+
+def _row_parallel_fp32_forward(module):
+    """``forward`` of a megatron-core ``TERowParallelLinear`` at TP > 1: ``_RowParallelFP32`` with fake quant on (the
+    input already quantized by its pre-hook, the decoded weight from ``_get_weight_tensors``), TE's otherwise."""
+    from megatron.core.extensions.transformer_engine import _resolve_is_first_microbatch
+
+    te_forward = module.forward
+    assert module.parallel_mode == "row" and module.tp_size > 1, (module.parallel_mode, module.tp_size)
+    assert not module.use_bias and not getattr(module, "ub_overlap_rs_fprop", False), "FP32 TP reduce: no bias / UB"
+    assert getattr(module, "symmetric_ar_type", None) is None, "FP32 TP reduce replaces TE's all-reduce"
+
+    def forward(x):
+        if not ENABLED:
+            return te_forward(x)
+        first = _resolve_is_first_microbatch(module)
+        (weight,) = module._get_weight_tensors()
+        out = _RowParallelFP32.apply(x, weight, module.tp_group, module.sequence_parallel,
+                                     module.fuse_wgrad_accumulation, first is True)
+        module.is_first_microbatch = False
+        return out if module.te_return_bias else (out, None)
+
+    return forward
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -907,6 +997,9 @@ def install(model) -> None:
         # wo_b's weight gradient multiplies its quantized input, as IsoExec's (wo_a's output is never BF16 there).
         module.register_forward_pre_hook(_input_pre_hook(rule, wgrad_on_input=hf_suffix != "attn.wo_b.weight"))
         module.register_forward_hook(_input_post_hook)
+        if hf_suffix in _ROW_PARALLEL and module.tp_size > 1:
+            module.forward = _row_parallel_fp32_forward(module)
+            count("fp32_tp_reduce")
         count(hf_suffix)
     assert counts.get("wo_a"), "no DeepSeek-V4.1 attention found to fake-quantize"
     model._dsv41_fake_quant = True
