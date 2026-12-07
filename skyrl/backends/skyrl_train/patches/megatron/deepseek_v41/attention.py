@@ -495,8 +495,11 @@ class CompressedSparseAttention2(MegatronModule):
         out = []
         for s0 in range(0, sq, _INDEXER_CHUNK):
             s1 = min(s0 + _INDEXER_CHUNK, sq)
-            scores = torch.einsum("sbhd,tbd->sbht", q[s0:s1], k).relu_()
-            scores = (scores * weights[s0:s1].unsqueeze(-1)).sum(dim=2)  # [c, b, n_c]
+            if FAKE_QUANT_KV == fake_quant.RECIPE:  # the engine's BF16 fold of the heads
+                scores = fake_quant.index_scores(q[s0:s1], k, weights[s0:s1])
+            else:
+                scores = torch.einsum("sbhd,tbd->sbht", q[s0:s1], k).relu_()
+                scores = (scores * weights[s0:s1].unsqueeze(-1)).sum(dim=2)  # [c, b, n_c]
             compress_lens = (torch.arange(s0 + 1, s1 + 1, device=x.device) // ratio).view(-1, 1, 1)
             scores.masked_fill_(positions >= compress_lens, -torch.inf)
             if self.is_candidate_source:
@@ -507,7 +510,10 @@ class CompressedSparseAttention2(MegatronModule):
                 )
             elif self.uses_candidates:
                 scores.masked_fill_(~state.candidates[s0:s1], -torch.inf)
-            vals, idxs = scores.topk(topk, dim=-1)
+            if FAKE_QUANT_KV == fake_quant.RECIPE:  # BF16 scores tie often: the engine keeps the lower position
+                vals, idxs = fake_quant.index_topk(scores, topk)
+            else:
+                vals, idxs = scores.topk(topk, dim=-1)
             out.append(torch.where(torch.isfinite(vals) & (idxs < compress_lens), idxs, -1))
         if self.is_candidate_source:
             state.candidates = torch.cat(candidates, dim=0)

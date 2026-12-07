@@ -225,8 +225,37 @@ def index_k(k: torch.Tensor) -> torch.Tensor:
 
 
 def index_q(q: torch.Tensor) -> torch.Tensor:
-    """Indexer query (``fused_indexer_q``): one E4M3 scale per (token, head) of 128 dims (folded into the weights)."""
+    """Indexer query (``fused_indexer_q``): one E4M3 scale per (token, head) of 128 dims. The scale is a power of two,
+    so applying it in the logits MMA (IsoExec) or folding it into the weights (vLLM) changes no bit."""
     return _fq(q, functools.partial(mxfp8_pow2_floor, block=INDEX_BLOCK))
+
+
+def index_scores(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Rows 20-21: the indexer's logits as DeepGEMM's SM100 MQA logits kernel computes them (the engine's and
+    IsoExec's): per (row, key) and head the FP32 dot product of the dequantized FP8 query and key, ``bf16(relu(d))``;
+    four BF16 ``fma.rn`` chains over the heads ``4i + c`` in ascending ``i``; ``(c0 + c2) + (c1 + c3)`` in BF16.
+    ``q [s, b, h, d]`` and ``k [t, b, d]`` hold the fake-quantized values, ``weights [s, b, h]`` BF16 values (the
+    weights projection times the exact power of two ``(d * h)^-0.5``). Returns ``[s, b, t]`` FP32 holding BF16."""
+    heads = q.size(2)
+    assert heads % 4 == 0, heads
+    d = torch.einsum("sbhd,tbd->sbht", q.float(), k.float())
+    s = d.relu_().bfloat16().float()
+    w = weights.float()
+    chains = []
+    for c in range(4):
+        acc = torch.zeros_like(s[:, :, 0])
+        for h in range(c, heads, 4):  # the product of two BF16 values is exact in FP32: one rounding, to BF16
+            acc = torch.addcmul(acc, s[:, :, h], w[:, :, h, None]).bfloat16().float()
+        chains.append(acc)
+    low = (chains[0] + chains[2]).bfloat16().float()
+    high = (chains[1] + chains[3]).bfloat16().float()
+    return (low + high).bfloat16().float()
+
+
+def index_topk(scores: torch.Tensor, k: int):
+    """``torch.topk`` under the engine's top-k order: score descending, ties to the lower position (``dsa_topk``)."""
+    order = scores.sort(dim=-1, descending=True, stable=True)
+    return order.values[..., :k], order.indices[..., :k]
 
 
 def attention_output(o: torch.Tensor) -> torch.Tensor:
@@ -437,7 +466,7 @@ def _slot_order(groups) -> torch.Tensor:
     return torch.cat([window.int(), *(torch.where(g == big, -1, g) for g in ordered)], dim=-1)
 
 
-def attention_fp32(out, query, kv, sink, groups, softmax_scale, rows_per_chunk=256) -> None:
+def attention_fp32(out, query, kv, sink, groups, softmax_scale, rows_per_chunk=2048) -> None:
     """Rows 22c-22h: the engine's sparse attention never rounds its output to BF16; FlashMLA's prefill (``out``, the
     trainer's output and its gradient path) normalizes it and rounds it to BF16 before the inverse RoPE and the cast.
     Recompute the engine's program (``dualrail_attn_lowbit``, vLLM's mega attention) from the same operands: query

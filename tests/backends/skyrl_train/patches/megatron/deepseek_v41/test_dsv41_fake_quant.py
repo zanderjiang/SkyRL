@@ -874,3 +874,46 @@ def test_inverse_rope_rotates_and_casts_the_fp32_output():
     assert torch.equal(cast, fq.attention_output_fp32(torch.full((2, 1, 1, 32), 6.0), scale.view(2, 1, 1)))
     assert torch.equal(cast, torch.full((2, 1, 1, 32), 3.0))
     assert calls == [(torch.bfloat16, False), (torch.bfloat16, True), (torch.float32, True)]
+
+
+def _bf16(x: float) -> float:
+    return float(torch.tensor(x, dtype=torch.float64).float().bfloat16().float())
+
+
+def test_index_scores_fold_the_heads_in_bf16():
+    """Rows 20-21: per head bf16(relu(q . k)), four BF16 fma chains over heads 4i + c, (c0 + c2) + (c1 + c3)."""
+    torch.manual_seed(5)
+    s, b, h, d, t = 3, 1, 8, 16, 5
+    q = torch.randn(s, b, h, d).bfloat16().float()
+    k = torch.randn(t, b, d).bfloat16().float()
+    weights = (torch.randn(s, b, h) * 2.0**-6).bfloat16().float()
+    got = fq.index_scores(q, k, weights)
+    assert got.shape == (s, b, t) and torch.equal(got.bfloat16().float(), got)
+    for i in range(s):
+        for j in range(t):
+            per_head = [_bf16(max(float((q[i, 0, hh].double() * k[j, 0].double()).sum()), 0.0)) for hh in range(h)]
+            chains = []
+            for c in range(4):
+                acc = 0.0
+                for hh in range(c, h, 4):  # fma.rn: the exact product plus acc, rounded once
+                    acc = _bf16(acc + per_head[hh] * float(weights[i, 0, hh]))
+                chains.append(acc)
+            want = _bf16(_bf16(chains[0] + chains[2]) + _bf16(chains[1] + chains[3]))
+            assert float(got[i, 0, j]) == want, (i, j)
+    # the native FP32 sum differs from the fold
+    native = (torch.einsum("sbhd,tbd->sbht", q, k).relu() * weights.unsqueeze(-1)).sum(dim=2)
+    assert not torch.equal(native, got)
+
+
+def test_index_topk_breaks_ties_to_the_lower_position():
+    scores = torch.tensor([[1.0, 3.0, 2.0, 3.0, float("-inf"), 2.0]])
+    vals, idxs = fq.index_topk(scores, 4)
+    assert idxs.tolist() == [[1, 3, 2, 5]] and vals.tolist() == [[3.0, 3.0, 2.0, 2.0]]
+    assert torch.equal(fq.index_topk(scores.expand(2, -1), 6)[1][1], torch.tensor([1, 3, 2, 5, 0, 4]))
+
+
+def test_index_weight_scale_is_a_power_of_two():
+    """The indexer's weights stay BF16 values after native's scale (the engine pre-scales by an exact 2^-k)."""
+    scale = 128**-0.5 * 32**-0.5
+    w = torch.randn(1000).bfloat16().float()
+    assert torch.equal((w * scale).bfloat16().float(), w * scale)
