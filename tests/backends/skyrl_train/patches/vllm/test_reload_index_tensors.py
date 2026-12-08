@@ -76,27 +76,38 @@ class _Experts:
 
 
 class _Mxfp4Method:
-    """Stands in for ``Mxfp4MoEMethod``: every reload's ``process_weights_after_loading`` rebuilds the kernel."""
+    """Stands in for ``Mxfp4MoEMethod``: every reload's ``process_weights_after_loading`` rebuilds the kernel, and
+    the quant config holds the layer's scale tensor of the moment."""
 
     def __init__(self):
         self._cache_permute_indices = {}
-        self._build_moe_kernel()
+        self.moe_kernel = None
 
-    def _build_moe_kernel(self):
+    def _build_moe_kernel(self, layer):
+        self.moe_quant_config = types.SimpleNamespace(w1_scale=layer.w13_weight_scale)
         self.moe_kernel = types.SimpleNamespace(impl=types.SimpleNamespace(fused_experts=_Experts()))
 
 
 def _model():
+    import torch
+
     method = _Mxfp4Method()
-    layers = (types.SimpleNamespace(quant_method=types.SimpleNamespace()), types.SimpleNamespace(quant_method=method))
+    moe = types.SimpleNamespace(quant_method=method, w13_weight_scale=torch.arange(4.0))
+    method._build_moe_kernel(moe)  # the load, inside the sleep pool
+    layers = (types.SimpleNamespace(quant_method=types.SimpleNamespace()), moe)
     return types.SimpleNamespace(modules=lambda: iter(layers)), method
 
 
 def _reload(model):
-    """``finalize_layerwise_reload``: each layer's ``process_weights_after_loading``."""
+    """``finalize_layerwise_reload``: each layer's ``process_weights_after_loading`` runs on a materialized copy of
+    its parameters, whose values the finalize then copies into the load-time ones it puts back on the layer."""
     for module in model.modules():
         if isinstance(module.quant_method, _Mxfp4Method):
-            module.quant_method._build_moe_kernel()
+            load_time = module.w13_weight_scale
+            module.w13_weight_scale = load_time.clone()  # materialized outside the sleep pool
+            module.quant_method._build_moe_kernel(module)
+            load_time.copy_(module.w13_weight_scale)
+            module.w13_weight_scale = load_time
 
 
 def _mixin_engine(model, monkeypatch):
@@ -152,6 +163,30 @@ def test_decode_graphs_read_the_rebuilt_moe_kernel_constants_across_level2_sleep
         assert experts.gemm1_alpha is None and experts.gemm1_beta is None
 
 
+@pytest.mark.parametrize("make_engine", [_mixin_engine, _sharded_rdt_engine], ids=["nccl_ipc", "sharded_rdt"])
+def test_reloaded_moe_kernel_holds_the_load_time_params_not_the_reload_copies(patch, monkeypatch, make_engine):
+    model, method = _model()
+    moe = list(model.modules())[1]
+    load_time = moe.w13_weight_scale
+    engine = make_engine(model, monkeypatch)
+    for _ in range(2):
+        engine.start_weight_update()
+        engine.finish_weight_update()
+        assert moe.w13_weight_scale is load_time
+        # Nothing holds the reload's copy, so it and its allocator segment are free before the engine sleeps.
+        assert method.moe_quant_config.w1_scale is load_time
+
+
+def test_rebuild_skips_layers_without_a_built_moe_kernel(patch):
+    model, _ = _model()
+    unbuilt = _Mxfp4Method()  # e.g. a backend whose process_weights_after_loading builds no modular kernel
+    layers = (*model.modules(), types.SimpleNamespace(quant_method=unbuilt), types.SimpleNamespace())
+    model = types.SimpleNamespace(modules=lambda: iter(layers))
+    assert patch.rebuild_moe_kernels_over_layer_params(model) == 1
+    assert unbuilt.moe_kernel is None
+    assert patch.rebuild_moe_kernels_over_layer_params(types.SimpleNamespace()) == 0
+
+
 def test_moe_kernel_constants_are_recorded_once_per_quant_method(patch):
     model, method = _model()
     load_time = method.moe_kernel.impl.fused_experts.gemm1_clamp_limit
@@ -203,3 +238,13 @@ def test_vllm_mxfp4_reload_still_rebuilds_the_experts_constants():
     init = inspect.getsource(trtllm.TrtLlmMxfp4ExpertsBase.__init__)
     for attr in ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit"):
         assert f"self.{attr} = torch.tensor(" in init
+
+
+def test_vllm_mxfp4_kernel_build_still_reads_the_layer_params():
+    # What the rebuild repairs: the quant config takes whatever scale tensors the layer holds when the kernel is built.
+    # If vLLM stops building the kernel from the layer, or builds it after the finalize, this patch is stale.
+    mxfp4 = pytest.importorskip("vllm.model_executor.layers.quantization.mxfp4")
+    assert "self.get_fused_moe_quant_config(layer)" in inspect.getsource(mxfp4.Mxfp4MoEMethod._build_moe_kernel)
+    quant_config = inspect.getsource(mxfp4.Mxfp4MoEMethod.get_fused_moe_quant_config)
+    assert "w1_scale = layer.w13_weight_scale" in quant_config
+    assert "self._build_moe_kernel(layer)" in inspect.getsource(mxfp4.Mxfp4MoEMethod._setup_kernel)

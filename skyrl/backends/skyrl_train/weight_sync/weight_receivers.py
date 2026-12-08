@@ -328,6 +328,7 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
         )
         from skyrl.backends.skyrl_train.patches.vllm.patch_reload_index_tensors import (
             rebind_moe_kernel_constants,
+            rebuild_moe_kernels_over_layer_params,
         )
 
         stacked = getattr(self, "_skyrl_nvfp4_stacked", None)
@@ -336,6 +337,8 @@ class SkyrlReceiveLifecycleMixin(SkyrlLoraStagingMixin, SkyrlCheckpointLoadMixin
             stacked.finish()  # raises on a stacked layer that never completed
         with torch.device(self.device):
             super().finish_weight_update()
+            # The reload built each MoE kernel over its materialized copies, outside the sleep pool.
+            rebuild_moe_kernels_over_layer_params(self.model)
             # A level-2 sleep zeroes MoE kernel constants that no reload rebuilds.
             restore_moe_kernel_constants(self.model)
             rebind_moe_kernel_constants(self.model)

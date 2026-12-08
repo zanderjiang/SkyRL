@@ -692,11 +692,14 @@ class SkyRLShardedRDTWeightTransferEngine(
         )
         from skyrl.backends.skyrl_train.patches.vllm.patch_reload_index_tensors import (
             rebind_moe_kernel_constants,
+            rebuild_moe_kernels_over_layer_params,
         )
 
         self.drain_pending()
         with torch.device(self.device):
             finalize_layerwise_reload(self.model, self.model_config)
+            # The reload built each MoE kernel over its materialized copies, outside the sleep pool.
+            rebuild_moe_kernels_over_layer_params(self.model)
             # A sleep for the sync (offload_kv_for_weight_sync) zeroes MoE kernel
             # constants that no reload rebuilds.
             restore_moe_kernel_constants(self.model)

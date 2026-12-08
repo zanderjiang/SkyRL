@@ -24,6 +24,15 @@ diverges from prefill. ``record_moe_kernel_constants`` records the load-time ten
 ``rebind_moe_kernel_constants`` copies each rebuilt object's values into them after every reload and points the
 object at them, so the graphs and the eager path read one tensor that each reload refills.
 
+The same rebuild also keeps the reload's materialized tensors alive outside the sleep pool. The reload runs
+``_build_moe_kernel`` while the layer holds its materialized parameters, which PyTorch's caching allocator serves
+outside the sleep pool, so the new quant config holds those scale (and bias) tensors. The layerwise finalize copies
+their values into the load-time parameters and puts those back on the layer, but the quant config keeps the copies.
+A sleep frees only memory that nothing references, so the copies survive every sleep, and so do the allocator segments
+they share with the reload's freed buffers. ``rebuild_moe_kernels_over_layer_params`` rebuilds the kernel over the
+restored parameters after the finalize: the quant config then holds the load-time tensors, with the same values, as at
+load, and the copies and their segments are free before the engine sleeps.
+
 Remove once vLLM keeps these on the host or rebuilds them on wake.
 """
 
@@ -98,6 +107,24 @@ def record_moe_kernel_constants(model: Any) -> int:
             )
             recorded += 1
     return recorded
+
+
+def rebuild_moe_kernels_over_layer_params(model: Any) -> int:
+    """Rebuild each reloaded MoE layer's quant config and experts kernel object over the layer's current parameters.
+
+    Call after the layerwise finalize and before ``rebind_moe_kernel_constants``. Returns the layers rebuilt."""
+    modules = getattr(model, "modules", None)
+    if modules is None:
+        return 0
+    rebuilt = 0
+    for module in modules():
+        quant_method = getattr(module, "quant_method", None)
+        build = getattr(quant_method, "_build_moe_kernel", None)
+        if build is None or getattr(quant_method, "moe_kernel", None) is None:
+            continue
+        build(module)
+        rebuilt += 1
+    return rebuilt
 
 
 def _layout(tensor: Any) -> Any:
